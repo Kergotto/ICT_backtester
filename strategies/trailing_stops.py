@@ -39,6 +39,41 @@ class ICTStructuralTrailingStop(BaseTrailingStopManager):
     Liquidity Cluster Sweep, and Single-TP Break-Even Trailing Stop Manager.
     """
 
+    # Last-leg anchor: the SL goes just beneath the last pullback low (LONG) instead of the
+    # older origin low when that last leg was a LIQUIDITY SWEEP, i.e. it ran at least this many
+    # RESTING swing lows: higher lows that formed between the origin low and the interim peak,
+    # BEFORE the pullback began (a support shelf that price consolidated on, then raided and
+    # reclaimed). A plain staircase pullback whose lower lows are formed by the pullback itself
+    # sweeps no resting liquidity, so the SL stays beneath the origin low.
+    #   Oct 9 ES 10:34: 10:33 @ 7837.75 ran the 7838.00/7838.25 shelf of 10:20-10:22 -> SL under 7837.75
+    #                   (the 10:13 origin low @ 7835.75 is too far).
+    #   Oct 2 NQ 10:16: 10:01-10:05 rallied straight up (no resting lows); the 10:07-10:11 lows were
+    #                   the pullback's own staircase -> SL stays under the 10:00 origin low @ 31157.
+    # It only applies while the SL still sits on the losing side of entry (risk reduction) and never
+    # locks profit by itself; once at break-even the existing trail rules govern (Oct 13 ES unchanged).
+    LAST_LEG_MIN_SWEPT_SWINGS: int = 2
+
+    @staticmethod
+    def _last_leg_extreme(window_df: pd.DataFrame, direction: str):
+        """
+        Extreme of the most recent pullback leg: everything after the interim peak
+        (LONG) / trough (SHORT) that preceded the current break bar.
+        Returns (price, time) or None when the window has no interim peak/trough.
+        """
+        if len(window_df) < 5:
+            return None
+        prior_sub = window_df.iloc[:-1]
+        if direction == "LONG":
+            pivot_ts = prior_sub["high"].idxmax()
+        else:
+            pivot_ts = prior_sub["low"].idxmin()
+        if not (window_df.index[1] < pivot_ts < prior_sub.index[-1]):
+            return None
+        leg = window_df[window_df.index >= pivot_ts]
+        if direction == "LONG":
+            return float(leg["low"].min()), leg["low"].idxmin()
+        return float(leg["high"].max()), leg["high"].idxmax()
+
     def on_bar_manage(
             self,
             ctx: BarContext,
@@ -272,6 +307,26 @@ class ICTStructuralTrailingStop(BaseTrailingStopManager):
             else:
                 pullback_time = window_df["low"].idxmin()
 
+            # Last-leg anchor (see LAST_LEG_MIN_SWEPT_SWINGS): trail just beneath the last low when the
+            # last leg raided resting higher lows that formed before the pullback began.
+            last_leg_anchor = False
+            sl_ref_time = pullback_time
+            leg_ext = self._last_leg_extreme(window_df, "LONG")
+            leg_swept_cluster = False
+            # Risk-reduction trail only: once the SL is at/past entry the verified BE/profit trail governs.
+            if leg_ext is not None and leg_ext[0] > pullback_low and pos.stop_loss < pos.entry_price:
+                leg_pivot_ts = window_df.iloc[:-1]["high"].idxmax()
+                leg_swept_cluster = sum(
+                    1 for s in ctx.confirmed_swings
+                    if s["type"] == "SwingLow"
+                    and pullback_time < s["time"] < leg_pivot_ts
+                    and float(s["price"]) > leg_ext[0]
+                ) >= self.LAST_LEG_MIN_SWEPT_SWINGS
+            if leg_swept_cluster:
+                pullback_low, pullback_time = leg_ext
+                sl_ref_time = pullback_time
+                last_leg_anchor = True
+
             prior_swings = [
                 s for s in ctx.confirmed_swings
                 if s["type"] == "SwingLow" and eff_window_start <= s["time"] < pullback_time
@@ -323,7 +378,7 @@ class ICTStructuralTrailingStop(BaseTrailingStopManager):
                 if pos.update_stop_loss(
                         cand_sl,
                         ctx.timestamp,
-                        f"below {pullback_time.strftime('%H:%M')} retrace cluster low @ {pullback_low:.2f}",
+                        f"below {sl_ref_time.strftime('%H:%M')} retrace cluster low @ {pullback_low:.2f}",
                 ):
                     pos.metadata["last_trail_event_time"] = ctx.timestamp
                     pos.metadata["last_trailed_pivot_time"] = pullback_time
@@ -335,6 +390,25 @@ class ICTStructuralTrailingStop(BaseTrailingStopManager):
                 pullback_time = high_matches[-1]
             else:
                 pullback_time = window_df["high"].idxmax()
+
+            # Mirror of the LONG rule: trail just above the last pullback high when the last leg
+            # raided resting lower highs that formed before the pullback began.
+            last_leg_anchor = False
+            sl_ref_time = pullback_time
+            leg_ext = self._last_leg_extreme(window_df, "SHORT")
+            leg_swept_cluster = False
+            if leg_ext is not None and leg_ext[0] < pullback_high and pos.stop_loss > pos.entry_price:
+                leg_pivot_ts = window_df.iloc[:-1]["low"].idxmin()
+                leg_swept_cluster = sum(
+                    1 for s in ctx.confirmed_swings
+                    if s["type"] == "SwingHigh"
+                    and pullback_time < s["time"] < leg_pivot_ts
+                    and float(s["price"]) < leg_ext[0]
+                ) >= self.LAST_LEG_MIN_SWEPT_SWINGS
+            if leg_swept_cluster:
+                pullback_high, pullback_time = leg_ext
+                sl_ref_time = pullback_time
+                last_leg_anchor = True
 
             prior_swing_start = pos.entry_time if already_trailed_after_tp1 else eff_window_start
             prior_swings = [
@@ -388,7 +462,7 @@ class ICTStructuralTrailingStop(BaseTrailingStopManager):
                 if pos.update_stop_loss(
                         cand_sl,
                         ctx.timestamp,
-                        f"above {pullback_time.strftime('%H:%M')} retrace cluster high @ {pullback_high:.2f}",
+                        f"above {sl_ref_time.strftime('%H:%M')} retrace cluster high @ {pullback_high:.2f}",
                 ):
                     pos.metadata["last_trail_event_time"] = ctx.timestamp
                     pos.metadata["last_trailed_pivot_time"] = pullback_time

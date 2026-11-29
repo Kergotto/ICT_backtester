@@ -34,6 +34,13 @@ class ExperienceConfig:
     enable_cross_index_exclusivity: bool = True
     enable_discretionary_targets: bool = True
     enable_partial_lot_quantization: bool = True
+    enable_dual_index_5m_alignment: bool = True
+    # Discretionary read of FVG validity: an FVG is spent once its own TF closes beyond a
+    # swing formed after it (continuation already happened). Off in the pure mechanical model.
+    enable_fvg_continuation_invalidation: bool = True
+    # No-proper-retrace (1M_COUNTER_BOS_ONLY) entries are an exception: they stay Grade A
+    # only when an intraday SMT raided >= 15m liquidity (15m pools formed before 09:30).
+    enable_no_retrace_smt_quality: bool = True
 
     @classmethod
     def full(cls) -> "ExperienceConfig":
@@ -50,6 +57,9 @@ class ExperienceConfig:
             enable_cross_index_exclusivity=False,
             enable_discretionary_targets=False,
             enable_partial_lot_quantization=False,
+            enable_dual_index_5m_alignment=False,
+            enable_fvg_continuation_invalidation=False,
+            enable_no_retrace_smt_quality=False,
         )
 
 
@@ -588,6 +598,114 @@ class ICTExperienceLayer:
             )
         return None
 
+    def check_dual_index_5m_alignment(
+            self,
+            direction: str,
+            retrace_type: str,
+            trend_5m: str,
+            sec_trend_5m: str,
+            symbol: str,
+            desync_since: Optional[pd.Timestamp] = None,
+            dir_smt_events: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[str]:
+        """
+        Dual-index 5m alignment gate for trend-continuation (Model 1) entries.
+
+        A 5m continuation trade is only valid when BOTH ES and NQ are 5m-aligned in the
+        trade direction. If the companion index is not (NEUTRAL or opposite), the trade is
+        rejected unless the divergence itself is explained by an SMT that:
+          1. formed at/after the moment the two indices' 5m trends went out of sync
+             (`desync_since`); SMTs that predate the desync, e.g. pre-market 1h/4h SMTs,
+             only strengthen bias and never unlock an entry; and
+          2. was confirmed by an MSS on the index being traded (`symbol`).
+        `SMT_REVERSAL_MODEL` is exempt (it has its own leader-vs-laggard gate).
+
+        Examples: Oct 6 ES 09:40 (5min SMT 09:35, MSS on ES) and Oct 21 ES 09:42 (1min SMT
+        09:40, MSS on ES) pass; Oct 9 ES 10:06 (1min SMT 10:05 confirmed on NQ) and Oct 9
+        NQ 10:10 (only 1h/4h SMTs formed before the 09:59 desync) are rejected.
+
+        Zero lookahead: `sec_trend_5m` and `desync_since` come from closed 5m candles at
+        this bar, and `dir_smt_events` are SMTs already confirmed and active at this bar.
+        """
+        if not self.config.enable_dual_index_5m_alignment:
+            return None
+        if retrace_type == "SMT_REVERSAL_MODEL":
+            return None
+
+        wanted_bias = "BULLISH" if direction == "LONG" else "BEARISH"
+        if trend_5m != wanted_bias or sec_trend_5m == wanted_bias:
+            return None
+
+        if desync_since is not None:
+            for ev in dir_smt_events or []:
+                ev_time = ev.get("time")
+                if (
+                        ev_time is not None
+                        and pd.Timestamp(ev_time) >= desync_since
+                        and ev.get("confirmation_asset") == symbol
+                ):
+                    return None
+
+        since_str = desync_since.strftime("%H:%M") if desync_since is not None else "n/a"
+        return (
+            f"Dual-index 5m misalignment: primary 5m is {trend_5m} but companion index 5m is "
+            f"{sec_trend_5m} (out of sync since {since_str}), and no {wanted_bias.title()} SMT formed "
+            f"after the desync was confirmed on {symbol} (5m continuation requires BOTH ES and NQ 5m {wanted_bias})."
+        )
+
+    NO_RETRACE_TYPES = ("1M_COUNTER_BOS_ONLY",)
+
+    def evaluate_no_retrace_smt_quality(
+            self,
+            retrace_type: str,
+            dir_smt_events: Optional[List[Dict[str, Any]]],
+            timestamp: pd.Timestamp,
+    ) -> Optional[Tuple[bool, str]]:
+        """
+        An entry without a proper retracement (no 5m FVG / EQ / OTE mitigated; only a 1m
+        counter-BOS pullback) is an EXCEPTION. It may keep its A-tier grade only when an
+        intraday SMT (formed today at/after 09:30) raided solid liquidity:
+          - a session high/low (SESSION), or a 1h/4h level, or
+          - a 15m level that was already in place before the 09:30 open.
+        Raiding only 1m/5m liquidity, or a 15m level created after the open, caps it at Grade B.
+        E.g. Oct 9 ES 10:12: the 10:10 5min SMT swept NQ's 30995.50 low, a 15m low formed at
+        09:45, after the open -> Grade B.
+        Returns None when the rule does not apply, else (qualifies, explanation).
+        """
+        if not self.config.enable_no_retrace_smt_quality or retrace_type not in self.NO_RETRACE_TYPES:
+            return None
+        ny_open = timestamp.replace(hour=9, minute=30, second=0, microsecond=0)
+        best_weak = None
+        for ev in dir_smt_events or []:
+            ev_time = ev.get("time")
+            if ev_time is None or not (ny_open <= pd.Timestamp(ev_time) <= timestamp):
+                continue
+            tier = str(ev.get("swept_liq_tier") or ev.get("timeframe") or "")
+            liq_time = ev.get("swept_liq_time")
+            lvl = ev.get("swept_level")
+            lvl_str = f"{float(lvl):.2f}" if lvl is not None else "n/a"
+            ev_hm = pd.Timestamp(ev_time).strftime("%H:%M")
+            asset = ev.get("sweep_asset", "")
+            if tier in ("SESSION", "1h", "4h") or (
+                    tier == "15min" and liq_time is not None and pd.Timestamp(liq_time) < ny_open
+            ):
+                liq_desc = tier if tier != "15min" else f"15m (formed {pd.Timestamp(liq_time).strftime('%m-%d %H:%M')})"
+                return True, (
+                    f"No-Retrace Exception Justified: {ev_hm} SMT raided {liq_desc} liquidity "
+                    f"({asset} @ {lvl_str})"
+                )
+            if best_weak is None:
+                if tier == "15min" and liq_time is not None:
+                    liq_desc = f"a 15m level formed after the open ({pd.Timestamp(liq_time).strftime('%H:%M')})"
+                else:
+                    liq_desc = f"only {tier} liquidity"
+                best_weak = f"{ev_hm} SMT raided {liq_desc} ({asset} @ {lvl_str})"
+        why = best_weak if best_weak is not None else "no intraday SMT formed since the 09:30 open"
+        return False, (
+            f"No-Retrace Exception Unjustified (capped at Grade B): {why}; needs an SMT on "
+            f"session/1h/4h liquidity or a 15m level formed before 09:30"
+        )
+
     # ------------------------------------------------------------------
     # 4. Symbol-Specific Structural SL Heuristics
     # ------------------------------------------------------------------
@@ -820,7 +938,9 @@ class ICTExperienceLayer:
                     })
                     tp2_cands = [
                         c for c in intermediate_15m[1:]
-                        if c["rr"] >= (tp1_cand["rr"] + 0.50) and c["rr"] <= (full_tp["rr"] - 0.50)
+                        # TP2 must sit >= 0.44R beyond TP1 (Oct 9 ES: 15m highs 7845.25 @ 1.80R and
+                        # 7847.75 @ 2.27R are both valid partials).
+                        if c["rr"] >= (tp1_cand["rr"] + 0.44) and c["rr"] <= (full_tp["rr"] - 0.50)
                     ]
                     if tp2_cands:
                         tp2_cand = tp2_cands[0]
@@ -904,6 +1024,38 @@ class ICTExperienceLayer:
                                 "tier": 2,
                                 "hit": False,
                             }]
+
+            # Partials are taken whenever valid ones exist, regardless of FullTP RR. HTF pools always
+            # outrank 15m liquidity, but when nothing else sits before FullTP, unbroken 15m pools serve
+            # as partials under the same rules as the homerun path: TP1 >= min TP1 RR, TP2 >= TP1 + 0.44R,
+            # and every partial >= 0.50R short of FullTP (e.g. Oct 9 ES 10:12: 15m 7845.125 @ 0.81R
+            # before the London high @ 1.82R).
+            if enable_partials and not best["partial_targets"]:
+                inter_15m = sorted(
+                    (
+                        c for c in all_directional_targets
+                        if "15MIN" in c["target_type"].upper()
+                           and min_tp1_rr <= c["rr"] <= (best["rr"] - 0.50)
+                    ),
+                    key=lambda x: x["rr"],
+                )
+                if inter_15m:
+                    chosen = [inter_15m[0]]
+                    tp2_pool = [c for c in inter_15m[1:] if c["rr"] >= (chosen[0]["rr"] + 0.44)]
+                    if tp2_pool:
+                        chosen.append(tp2_pool[0])
+                    best["partial_targets"] = [
+                        {
+                            "label": f"TP{i + 1}",
+                            "price": float(c["price"]),
+                            "rr": round(float(c["rr"]), 2),
+                            "weight": partial_cut_pct,
+                            "target_type": c["target_type"],
+                            "tier": c["tier"],
+                            "hit": False,
+                        }
+                        for i, c in enumerate(chosen)
+                    ]
 
             return best, ""
 

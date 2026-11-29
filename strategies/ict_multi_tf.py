@@ -5,7 +5,7 @@ from datetime import time
 from typing import Dict, List, Optional, Tuple, Any
 import pandas as pd
 
-from domain.fvg import FairValueGap
+from domain.fvg import FairValueGap, find_fvg_continuation_break
 from domain.liquidity import SessionManager
 from engine.event_bus import BarContext
 from engine.broker import SimulatedBroker
@@ -273,6 +273,33 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
         pos = portfolio.positions[ctx.symbol]
         self.trailing_stop_manager.on_bar_manage(ctx, pos, broker, portfolio)
 
+    @staticmethod
+    def _fvg_continuation_break(
+            ctx: BarContext, fvg: FairValueGap, tf_minutes: int
+    ) -> Optional[Tuple[pd.Timestamp, float, pd.Timestamp]]:
+        """
+        Builds the FVG's own-timeframe candles from 1m history and asks the domain
+        rule whether a continuation close has already spent the FVG.
+
+        Only candles that closed STRICTLY BEFORE the current 1m bar count. The current
+        bar is the entry trigger; when it is also the candle that breaks structure back
+        in the trade direction, that break is the entry confirmation itself, not a prior
+        continuation that spent the FVG. (Excluding it also keeps this zero-lookahead.)
+        """
+        tf = pd.Timedelta(minutes=tf_minutes)
+        hist = ctx.history_df
+        sub = hist[hist.index >= (fvg.creation_time - 2 * tf)]
+        if sub.empty:
+            return None
+        if tf_minutes > 1:
+            sub = sub.resample(f"{tf_minutes}min", closed="left", label="left").agg(
+                {"open": "first", "high": "max", "low": "min", "close": "last"}
+            ).dropna()
+            sub = sub[(sub.index + tf - pd.Timedelta(minutes=1)) < ctx.timestamp]
+        else:
+            sub = sub[sub.index < ctx.timestamp][["open", "high", "low", "close"]]
+        return find_fvg_continuation_break(fvg, sub)
+
     def _evaluate_retracement_and_trigger(
             self,
             ctx: BarContext,
@@ -347,6 +374,7 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
 
         touched_5m_fvgs: List[FairValueGap] = []
         fvg_5m_strs: List[str] = []
+        spent_fvg_strs: List[str] = []
 
         fvg_sources = [("5m", ctx.active_fvgs_5m, 4)]
         if is_short_synthetic:
@@ -372,6 +400,19 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
                         is_hit = True
 
                 if is_hit:
+                    brk = (
+                        self._fvg_continuation_break(ctx, f, 5 if tf_label == "5m" else 1)
+                        if self.experience_config.enable_fvg_continuation_invalidation
+                        else None
+                    )
+                    if brk is not None:
+                        brk_ts, brk_level, _ = brk
+                        side = "above" if f.fvg_type == "BISI" else "below"
+                        spent_fvg_strs.append(
+                            f"{tf_label} {f.fvg_type} [{f.bottom:.2f}-{f.top:.2f}] (formed {f.creation_time.strftime('%H:%M')}) "
+                            f"spent by {tf_label} close {side} {brk_level:.2f} at {brk_ts.strftime('%m-%d %H:%M')}"
+                        )
+                        continue
                     desc_s = f"{tf_label} {f.fvg_type} [{f.bottom:.2f}-{f.top:.2f}] (formed {f.creation_time.strftime('%H:%M')})"
                     touched_5m_fvgs.append(f)
                     fvg_5m_strs.append(desc_s)
@@ -471,7 +512,8 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
             0,
             [],
             trigger_desc,
-            "No valid 5m FVG, 5m Equilibrium, 5m OTE, or prior 1m counter-BOS pullback occurred before this 1m break.",
+            "No valid 5m FVG, 5m Equilibrium, 5m OTE, or prior 1m counter-BOS pullback occurred before this 1m break."
+            + (f" Touched FVG(s) already spent: {'; '.join(spent_fvg_strs)}." if spent_fvg_strs else ""),
         )
 
     def _compute_stop_loss(
@@ -871,6 +913,24 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
                 )
                 continue
 
+            # Layer 2: Dual-index 5m alignment gate. Placed last among the filters (decisions are
+            # order-independent) so earlier, more specific rejection reasons keep being reported.
+            dual_index_msg = self.experience.check_dual_index_5m_alignment(
+                direction=direction,
+                retrace_type=retrace_type,
+                trend_5m=trend_5m,
+                sec_trend_5m=sec_5m,
+                symbol=ctx.symbol,
+                desync_since=getattr(ctx, "trend_5m_desync_since", None),
+                dir_smt_events=(bull_smts if direction == "LONG" else bear_smts),
+            )
+            if dual_index_msg is not None:
+                self._log_diagnostic(
+                    date_str,
+                    f"[{t_hm}] {direction} ({trigger_desc}, {retrace_type}) -> Rejected: {dual_index_msg}",
+                )
+                continue
+
             grade, score, pros, cons = self.grade_setup(
                 direction=direction,
                 target_info=target_info,
@@ -883,6 +943,20 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
                 liquidity_taken_level=dir_exhaustion,
                 has_cross_index_htf_smt_alignment=has_cross_index_htf_smt_alignment,
             )
+
+            no_retrace_check = self.experience.evaluate_no_retrace_smt_quality(
+                retrace_type,
+                bull_smts if direction == "LONG" else bear_smts,
+                ctx.timestamp,
+            )
+            # Only annotate setups the rule can still affect (already-B setups keep their audited wording).
+            if no_retrace_check is not None and grade != "B":
+                justified, no_retrace_msg = no_retrace_check
+                if justified:
+                    pros.append(no_retrace_msg)
+                else:
+                    cons.append(no_retrace_msg)
+                    grade = "B"
 
             partial_targets = target_info.get("partial_targets", [])
 

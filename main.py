@@ -26,7 +26,7 @@ BACKTEST_END_DATE: Optional[str] = "2026-10-27 17:00:00"
 RUN_ABLATION_COMPARISON: bool = True
 
 # Audit log filter mode: "FOCUS" (9 focus dates), "NON_FOCUS" (Phase 2 false-positive review), or "ALL"
-AUDIT_MODE: str = "FOCUS"
+AUDIT_MODE: str = "NON_FOCUS"
 
 # Focus dates from your manual TradingView journal
 FOCUS_AUDIT_DATES: Optional[List[str]] = [

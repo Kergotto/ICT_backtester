@@ -47,6 +47,105 @@ def _ts_to_ns(ts: pd.Timestamp) -> int:
     return int(ts.as_unit("ns").value) if hasattr(ts, "as_unit") else int(ts.value)
 
 
+def _annotate_smt_swept_liquidity(
+        smt_events: List[Dict[str, Any]],
+        df_by_asset: Dict[str, pd.DataFrame],
+        macro_by_asset: Dict[str, List[Dict[str, Any]]],
+) -> None:
+    """
+    Tags every SMT with the strongest liquidity its sweep actually raided, in place:
+      ev["swept_liq_tier"] in {"SESSION", "4h", "1h", "15min", "5min", "1min"}
+      ev["swept_liq_time"]  = creation time of that liquidity (None for SESSION / HTF SMTs)
+    Session SMTs and 1h/4h SMTs raid session / HTF liquidity by construction. For 1m/5m/15m
+    SMTs the swept level is looked up on the SWEEPING index: a session high/low at that exact
+    price -> SESSION, else a 1h / 15m fractal swing at that exact price formed no later than
+    the swept swing -> 1h / 15min, else the SMT's own swing timeframe.
+    Uses only candles at/before the swept swing, so it adds no lookahead.
+    """
+    swings_cache: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+
+    def tf_swings(asset: str, tf: str) -> List[Dict[str, Any]]:
+        key = (asset, tf)
+        if key not in swings_cache:
+            df = df_by_asset.get(asset)
+            swings_cache[key] = (
+                detect_htf_swings(resample_tv_timeframe(df, tf)) if df is not None and len(df) >= 3 else []
+            )
+        return swings_cache[key]
+
+    for ev in smt_events:
+        tf = str(ev.get("timeframe", ""))
+        ev["swept_liq_time"] = None
+        if ev.get("session_label"):
+            ev["swept_liq_tier"] = "SESSION"
+            continue
+        if tf in ("1h", "4h"):
+            ev["swept_liq_tier"] = tf
+            continue
+        asset = ev.get("sweep_asset")
+        lvl = ev.get("swept_level")
+        swept_time = ev.get("swept_time") or ev["time"]
+        ev["swept_liq_tier"] = tf
+        if asset is None or lvl is None:
+            continue
+        lvl = float(lvl)
+        want_bsl = "BEARISH" in str(ev.get("type", "")).upper()
+
+        is_session_level = False
+        for mp in macro_by_asset.get(asset, []):
+            try:
+                p_type, _sess, m_price, m_time = extract_macro_dict_fields(mp)
+            except Exception:
+                continue
+            if (p_type == "BSL") == want_bsl and abs(m_price - lvl) < 1e-6 and m_time <= swept_time:
+                is_session_level = True
+                break
+        if is_session_level:
+            ev["swept_liq_tier"] = "SESSION"
+            continue
+
+        sw_type = "SwingHigh" if want_bsl else "SwingLow"
+        for htf in ("1h", "15min"):
+            match = [
+                sw for sw in tf_swings(asset, htf)
+                if sw["type"] == sw_type and abs(float(sw["price"]) - lvl) < 1e-6 and sw["time"] <= swept_time
+            ]
+            if match:
+                ev["swept_liq_tier"] = htf
+                ev["swept_liq_time"] = max(sw["time"] for sw in match)
+                break
+
+
+def _drop_redundant_revived_pools(catalog: List[Dict[str, Any]], price_tol: float) -> List[Dict[str, Any]]:
+    """
+    A revived target-only pool (fresh liquidity re-forming at a price whose earlier pool was
+    already taken) exists only to fill a gap in the catalog. When another catalog pool of the
+    same side already represents that liquidity (within `price_tol`, created on the same
+    candle of the pool's timeframe, and still untaken when the revived pool formed), the
+    revived copy is redundant and is dropped.
+    E.g. Oct 16 NQ: revived 15m 30085.50 duplicates the structural 15m 09:00 high @ 30085.75,
+    while Oct 9 ES revived 15m 09:00 @ 7845.25 stays (the 7844.00 pool is the 09:30 candle).
+    """
+    keep: List[Dict[str, Any]] = []
+    for e in catalog:
+        if e.get("revived_after_taken", False):
+            e_cre = e["pool"].creation_time
+            same_candle_s = pd.Timedelta(str(e.get("timeframe") or "15min")).total_seconds()
+            redundant = any(
+                o is not e
+                and not o.get("revived_after_taken", False)
+                and o["pool_type"] == e["pool_type"]
+                and abs(float(o["price"]) - float(e["price"])) <= price_tol
+                and abs((o["pool"].creation_time - e_cre).total_seconds()) < same_candle_s
+                and (o.get("first_touch_time") is None or o["first_touch_time"] >= e_cre)
+                for o in catalog
+            )
+            if redundant:
+                continue
+        keep.append(e)
+    return keep
+
+
 def _index_to_ns(idx: pd.DatetimeIndex) -> np.ndarray:
     if len(idx) == 0:
         return np.empty(0, dtype=np.int64)
@@ -103,6 +202,10 @@ class BarContext:
     active_fib_range_5m: Optional[FibonacciRange] = None
     htf_trends: Dict[str, str] = field(default_factory=dict)
     sec_htf_trends: Dict[str, str] = field(default_factory=dict)
+    # Close time of the first closed 5m bar of the CURRENT run in which the primary and
+    # companion 5m trends disagree (None while they agree). Lets the strategy tell an SMT
+    # that formed after the indices went out of sync from one that merely predates it.
+    trend_5m_desync_since: Optional[pd.Timestamp] = None
     target_pools: List[Dict[str, Any]] = field(default_factory=list)
     active_weekend_gaps: List[WeekendGap] = field(default_factory=list)
     liquidity_taken_level: str = "LOW"
@@ -1097,7 +1200,9 @@ class BacktestEngine:
                                         (new_pool, sw_p, latest_sw["time"], False, None, is_valid_eq_hl)
                                     )
 
-                        # Include 15m pullback-bounce highs (e.g. Oct 8 02:00 @ 7845.25 -> 7845.00 pool)
+                        # Include 15m pullback-bounce highs (e.g. Oct 8 02:00 @ 7845.25 -> 7845.00 pool).
+                        # The NEXT candle may tie the bounce extreme: an equal high/low is a double
+                        # top/bottom, i.e. resting liquidity (e.g. Oct 9 08:15 & 08:30 both @ 7847.75).
                         if tf_rule == "15min" and len(df_htf) >= 5:
                             h_15 = df_htf["high"].to_numpy(dtype=float)
                             l_15 = df_htf["low"].to_numpy(dtype=float)
@@ -1110,7 +1215,7 @@ class BacktestEngine:
                                 if (
                                         c_15[k_15 - 1] < o_15[k_15 - 1]
                                         and h_15[k_15] > c_15[k_15 - 1]
-                                        and h_15[k_15] > h_15[k_15 + 1]
+                                        and h_15[k_15] >= h_15[k_15 + 1]
                                         and h_15[k_15] > h_15[k_15 + 2]
                                 ):
                                     sw_p = float(h_15[k_15])
@@ -1127,7 +1232,7 @@ class BacktestEngine:
                                         c_15[k_15 - 1] > o_15[k_15 - 1]
                                         and (c_15[k_15] < o_15[k_15] or l_15[k_15] < o_15[k_15 - 1])
                                         and l_15[k_15] < c_15[k_15 - 1]
-                                        and l_15[k_15] < l_15[k_15 + 1]
+                                        and l_15[k_15] <= l_15[k_15 + 1]
                                         and l_15[k_15] < l_15[k_15 + 2]
                                 ):
                                     sw_p = float(l_15[k_15]) + 0.25
@@ -1156,7 +1261,12 @@ class BacktestEngine:
                                 continue
 
                             is_duplicate = False
+                            revived_after_taken = False
                             for existing in htf_target_catalog:
+                                # Revived target-only pools never suppress later candidates; they exist
+                                # purely as extra TP targets and must not alter the original catalog.
+                                if existing.get("revived_after_taken", False):
+                                    continue
                                 if existing["pool_type"] == p.pool_type:
                                     if (
                                             abs(existing["price"] - p_price) <= dedup_price_tol
@@ -1164,6 +1274,14 @@ class BacktestEngine:
                                                          "pool"].creation_time - orig_creation_ts).total_seconds()) <= 12 * 3600
                                     ):
                                         if not is_tp_only or existing.get("first_touch_time") is None:
+                                            # A matching pool that was already TAKEN before this new swing
+                                            # formed is spent liquidity, so it cannot suppress fresh liquidity
+                                            # re-forming at the same price (Oct 9: 15m 7845.25 formed 03:15,
+                                            # broken 03:52, vs the new 15m high @ 7845.25 formed 09:00).
+                                            existing_ft = existing.get("first_touch_time")
+                                            if existing_ft is not None and existing_ft < orig_creation_ts:
+                                                revived_after_taken = True
+                                                continue
                                             is_duplicate = True
                                             break
                             if is_duplicate:
@@ -1184,8 +1302,12 @@ class BacktestEngine:
                                 "session_origin": "",
                                 "target_type": t_type,
                                 "tier": effective_tier,
-                                "is_major_exhaustion_pool": is_major,
-                                "is_target_only_pool": is_tp_only,
+                                "is_major_exhaustion_pool": is_major and not revived_after_taken,
+                                # Re-formed liquidity at an already-taken price is kept as a TP target
+                                # only; it does not feed sweep/exhaustion accounting, whose history
+                                # already counted the original pool being taken.
+                                "is_target_only_pool": is_tp_only or revived_after_taken,
+                                "revived_after_taken": revived_after_taken,
                                 "confirm_time": conf_ts,
                                 "first_touch_type": res_type,
                                 "first_touch_time": res_ts,
@@ -1257,7 +1379,7 @@ class BacktestEngine:
             "struct_events_5m": struct_events_5m,
             "struct_5m_times": struct_5m_times,
             "struct_df_by_tf": struct_df_by_tf,
-            "htf_target_catalog": htf_target_catalog,
+            "htf_target_catalog": _drop_redundant_revived_pools(htf_target_catalog, dedup_price_tol),
             "major_session_catalog": major_session_catalog,
             "macro_list": macro_list,
             "near_ath_dates": near_ath_dates,
@@ -1436,6 +1558,11 @@ class BacktestEngine:
                     by_sweep_sig[sig] = ev
                     deduped_smt.append(ev)
                 smt_events = sorted(deduped_smt, key=lambda x: x["time"])
+                _annotate_smt_swept_liquidity(
+                    smt_events,
+                    {"ES": df_es_base, "NQ": df_nq_base},
+                    {"ES": es_mac, "NQ": nq_mac},
+                )
                 smt_prof["dedup"] += pytime.perf_counter() - _t
                 BacktestEngine._GLOBAL_SMT_CACHE[smt_key] = smt_events
 
@@ -1920,6 +2047,31 @@ class BacktestEngine:
                     else:
                         sec_htf_trends[tf_key] = htf_trends.get(tf_key, "BULLISH")
 
+                desync_since = None
+                prim_5m_entry = prim_trend_fast.get("5min")
+                sec_5m_entry = sec_trend_fast.get("5min")
+                if (
+                        prim_5m_entry is not None
+                        and sec_5m_entry is not None
+                        and prim_5m_entry[6] > 0
+                        and htf_trends.get("5min") != sec_htf_trends.get("5min")
+                ):
+                    p5_close_ns = prim_5m_entry[0]
+                    k_now = bisect_right(p5_close_ns, t_ns) - 1
+                    k = k_now
+                    k_floor = max(0, k_now - 576)  # at most ~2 trading days of 5m bars
+                    while k >= k_floor:
+                        ck_ns = p5_close_ns[k]
+                        if trend_fn(prim_5m_entry, ck_ns) == trend_fn(sec_5m_entry, ck_ns):
+                            break
+                        k -= 1
+                    first_diff_k = k + 1
+                    desync_since = (
+                        pd.Timestamp(p5_close_ns[first_diff_k], tz=t.tz)
+                        if 0 <= first_diff_k <= k_now
+                        else t
+                    )
+
                 cur_date = t.date()
                 ath_active = (cur_date in prim_near_ath_dates) or (cur_date in sec_near_ath_dates)
                 htf_trends["ath_regime"] = "ACTIVE" if ath_active else "NONE"
@@ -2052,6 +2204,7 @@ class BacktestEngine:
                 vis_swings_5m, vis_struct_5m, vis_fvgs_5m = [], [], []
                 active_dr_5m, active_fib_5m = None, None
                 htf_trends, sec_htf_trends = {}, {}
+                desync_since = None
                 vis_targets, vis_gaps, taken_since_open = [], [], []
                 liq_taken_lvl = "LOW"
                 liq_taken_by_dir = {"LONG": "LOW", "SHORT": "LOW"}
@@ -2083,6 +2236,7 @@ class BacktestEngine:
                 active_fib_range_5m=active_fib_5m,
                 htf_trends=htf_trends,
                 sec_htf_trends=sec_htf_trends,
+                trend_5m_desync_since=desync_since,
                 target_pools=vis_targets,
                 active_weekend_gaps=vis_gaps,
                 liquidity_taken_level=liq_taken_lvl,

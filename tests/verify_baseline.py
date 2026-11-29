@@ -8,7 +8,7 @@ import math
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
@@ -292,11 +292,104 @@ def _diff_values(expected: Any, actual: Any, path: str, diffs: List[str], tol: f
         diffs.append(f"{path}: expected {expected!r}, got {actual!r}")
 
 
+FOCUS_DATE_SET = set(FOCUS_AUDIT_DATES or [])
+
+
+def _trade_date(trade: Dict[str, Any]) -> str:
+    """Extracts the 'YYYY-MM-DD' NY date from a serialized trade's ISO entry_time."""
+    entry = trade.get("entry_time")
+    return str(entry)[:10] if entry else ""
+
+
+def _focus_trades_by_date(variant: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
+    """Buckets a variant's serialized trades by NY entry date, keeping only Focus Dates."""
+    buckets: Dict[str, List[Dict[str, Any]]] = {d: [] for d in FOCUS_DATE_SET}
+    for trade in variant.get("trades", []) or []:
+        d = _trade_date(trade)
+        if d in FOCUS_DATE_SET:
+            buckets[d].append(trade)
+    return buckets
+
+
+def _diff_focus_dates(golden: Dict[str, Any], current: Dict[str, Any]) -> Tuple[List[str], List[str], int]:
+    """
+    Focus-Dates-only zero-regression gate.
+
+    Matches trades by NY entry DATE rather than by array index, so adding or
+    removing a NON-focus trade can never cascade index-mismatch diffs into this
+    gate -- the exact failure mode that makes the full-snapshot diff unusable
+    while the remaining Non-Focus dates are still being audited.
+
+    Diffs are split into two buckets:
+      * critical  -- trades and focus_window_summaries. These are what the
+                     zero-regression invariant actually protects; any diff here
+                     is a real regression.
+      * drift     -- focus_diagnostics prose for REJECTED setups. Wording here
+                     legitimately changes when a target-selection or liquidity
+                     fix lands, so it is reported but does not fail the gate.
+
+    Returns (critical_diffs, drift_diffs, golden_focus_trade_records_compared).
+    """
+    diffs: List[str] = []
+    drift: List[str] = []
+    golden_focus_trades = 0
+
+    g_syms = golden.get("symbols", {}) or {}
+    c_syms = current.get("symbols", {}) or {}
+
+    for sym in sorted(set(g_syms) | set(c_syms)):
+        g_sym, c_sym = g_syms.get(sym), c_syms.get(sym)
+        if not isinstance(g_sym, dict) or not isinstance(c_sym, dict):
+            diffs.append(f"FOCUS.symbols.{sym}: symbol present on only one side")
+            continue
+
+        g_vars = g_sym.get("variants", {}) or {}
+        c_vars = c_sym.get("variants", {}) or {}
+        for name in sorted(set(g_vars) | set(c_vars)):
+            if name not in g_vars or name not in c_vars:
+                side = "golden" if name not in c_vars else "current"
+                diffs.append(f"FOCUS.{sym}.variants.{name}: variant present in {side} only")
+                continue
+
+            g_by_date = _focus_trades_by_date(g_vars[name])
+            c_by_date = _focus_trades_by_date(c_vars[name])
+            for d in sorted(FOCUS_DATE_SET):
+                g_list = g_by_date.get(d, [])
+                c_list = c_by_date.get(d, [])
+                golden_focus_trades += len(g_list)
+                base = f"FOCUS[{d}].{sym}.{name}"
+                if len(g_list) != len(c_list):
+                    diffs.append(
+                        f"{base}: focus-date trade COUNT changed - expected {len(g_list)}, got {len(c_list)}"
+                    )
+                for i in range(min(len(g_list), len(c_list))):
+                    _diff_values(g_list[i], c_list[i], f"{base}[{i}]", diffs)
+
+        # Both blocks below are already date-keyed, so index cascades cannot occur.
+        for key, sink in (("focus_window_summaries", diffs), ("focus_diagnostics", drift)):
+            g_blk = g_sym.get(key, {}) or {}
+            c_blk = c_sym.get(key, {}) or {}
+            for d in sorted(FOCUS_DATE_SET):
+                if d in g_blk or d in c_blk:
+                    _diff_values(g_blk.get(d), c_blk.get(d), f"FOCUS[{d}].{sym}.{key}", sink)
+
+    return diffs, drift, golden_focus_trades
+
+
+def _print_diffs(diffs: List[str], limit: int = 50) -> None:
+    for line in diffs[:limit]:
+        print(f"   - {line}")
+    if len(diffs) > limit:
+        print(f"   ... and {len(diffs) - limit} more diffs.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Golden Baseline Snapshot Recorder & Zero-Regression Diff Verifier")
     parser.add_argument("--record", action="store_true", help="Record a new Golden Baseline snapshot JSON.")
     parser.add_argument("--use-cache", action="store_true", help="Allow on-disk domain cache instead of cold bypass.")
     parser.add_argument("--snapshot", type=Path, default=SNAPSHOT_PATH, help="Path to snapshot JSON file.")
+    parser.add_argument("--focus-only", action="store_true",
+                        help="Exit status reflects ONLY the Focus-Dates gate (both sections still print).")
     args = parser.parse_args()
 
     current = _collect_snapshot(bypass_disk_cache=not args.use_cache)
@@ -318,16 +411,46 @@ def main() -> int:
     diffs: List[str] = []
     _diff_values(golden, current, path="", diffs=diffs)
 
+    focus_diffs, focus_drift, focus_trade_count = _diff_focus_dates(golden, current)
+    focus_vacuous = (not FOCUS_DATE_SET) or focus_trade_count == 0
+    focus_ok = (not focus_vacuous) and not focus_diffs
+
+    print()
+    print("=" * 100)
+    print(f"🔒 FOCUS-DATES-ONLY GATE — {len(FOCUS_DATE_SET)} locked dates, matched by entry date (index-shift immune)")
+    print("=" * 100)
+    if not FOCUS_DATE_SET:
+        print("⚠️  FOCUS GATE VACUOUS: FOCUS_AUDIT_DATES is empty in main.py — nothing was compared.")
+    elif focus_trade_count == 0:
+        print("⚠️  FOCUS GATE VACUOUS: snapshot holds 0 trades on the Focus Dates — nothing was compared.")
+    elif focus_ok:
+        print(f"✅ FOCUS GATE: PASS — 0 diffs across {focus_trade_count} locked focus-date trade records")
+        print("   (every entry, exit, SL, TP, partial exit, trailing step, PnL and window summary).")
+    else:
+        print(f"❌ FOCUS GATE: FAIL — {len(focus_diffs)} CRITICAL diffs on locked Focus Dates")
+        _print_diffs(focus_diffs)
+
+    if focus_drift:
+        print()
+        print(f"⚠️  {len(focus_drift)} rejected-setup diagnostic TEXT diff(s) on Focus Dates (informational, does not fail the gate):")
+        _print_diffs(focus_drift, limit=10)
+
+    print()
+    print("=" * 100)
+    print("📜 FULL-SNAPSHOT DIFF — includes Non-Focus dates still under audit")
+    print("=" * 100)
     if not diffs:
         print("✅ ZERO-REGRESSION VERIFICATION: PASS (0 diffs across all trades, PnL, trailing stops, and focus-date diagnostics)")
-        return 0
+    else:
+        print(f"❌ ZERO-REGRESSION VERIFICATION: FAIL ({len(diffs)} diffs detected)")
+        _print_diffs(diffs)
 
-    print(f"❌ ZERO-REGRESSION VERIFICATION: FAIL ({len(diffs)} diffs detected)")
-    for line in diffs[:50]:
-        print(f"   - {line}")
-    if len(diffs) > 50:
-        print(f"   ... and {len(diffs) - 50} more diffs.")
-    return 1
+    if args.focus_only:
+        print()
+        print(f"--focus-only: exit status reflects the Focus gate only — {'PASS' if focus_ok else 'FAIL'}.")
+        return 0 if focus_ok else 1
+
+    return 0 if not diffs else 1
 
 
 if __name__ == "__main__":

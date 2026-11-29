@@ -7,6 +7,8 @@ from typing import List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from domain.swings import detect_swings
+
 
 @dataclass(slots=True)
 class FairValueGap:
@@ -258,3 +260,50 @@ def track_fvgs(df: pd.DataFrame) -> List[FairValueGap]:
             next_fvg_bar = bar_indices[fvg_idx] if fvg_idx < num_fvgs else -1
 
     return fvgs
+
+
+def find_fvg_continuation_break(
+        fvg: FairValueGap,
+        df_tf_closed: pd.DataFrame,
+) -> Optional[Tuple[pd.Timestamp, float, pd.Timestamp]]:
+    """
+    An FVG is only a valid entry array until price breaks structure again in the
+    FVG's own direction on the FVG's own timeframe.
+
+    BISI (bullish): once any swing high formed at/after the FVG's creation candle
+    is closed ABOVE by a later candle, the FVG is spent.
+    SIBI (bearish): once any swing low formed at/after creation is closed BELOW.
+
+    Swings use the project's canonical 2-candle definition (`detect_swings`), whose
+    timestamp is the turning candle, so a swing completed by the FVG's own third
+    candle counts (e.g. 5m BISI formed 21:45 with the 21:40/21:45 swing high
+    @ 7834.00, broken by the 21:55 candle's close).
+
+    `df_tf_closed` must contain ONLY fully closed candles of the FVG's timeframe,
+    starting at least two candles before `fvg.creation_time`; the caller is
+    responsible for that cutoff, which is what keeps this zero-lookahead.
+
+    Returns (break_candle_time, broken_swing_price, swing_time) or None.
+    """
+    if df_tf_closed is None or len(df_tf_closed) < 3:
+        return None
+
+    swings = detect_swings(df_tf_closed)
+    want = "SwingHigh" if fvg.fvg_type == "BISI" else "SwingLow"
+    struct_swings = [s for s in swings if s["type"] == want and s["time"] >= fvg.creation_time]
+    if not struct_swings:
+        return None
+
+    idx = df_tf_closed.index
+    closes = df_tf_closed["close"].to_numpy(dtype=float)
+    best: Optional[Tuple[pd.Timestamp, float, pd.Timestamp]] = None
+    for sw in struct_swings:
+        start = int(idx.searchsorted(sw["time"], side="right"))
+        level = float(sw["price"])
+        for j in range(start, len(closes)):
+            broke = closes[j] > level if fvg.fvg_type == "BISI" else closes[j] < level
+            if broke:
+                if best is None or idx[j] < best[0]:
+                    best = (idx[j], level, sw["time"])
+                break
+    return best
