@@ -1118,11 +1118,10 @@ class BacktestEngine:
                             df_htf, self._shift_swings_for_structure(df_htf, sw_for_struct)
                         )
                         if tf_rule != "4h":
-                            sw_for_ifvg = (
-                                self._filter_1h_structural_swings(df_htf, sw_for_liq)
-                                if tf_rule == "1h"
-                                else sw_for_struct
-                            )
+                            # IFVG legs are anchored on the canonical 2-candle swings
+                            # (same as 15m), so the leg's last FVG is judged from the
+                            # true swing that started the leg.
+                            sw_for_ifvg = sw_for_struct
                             self._extract_structure_events(
                                 st_htf, tf_minutes=tf_min, swings=sw_for_ifvg, fvgs=fvgs_htf
                             )
@@ -1212,8 +1211,13 @@ class BacktestEngine:
                             for k_15 in range(1, len(df_htf) - 2):
                                 if t_15[k_15] < times[0]:
                                     continue
+                                # Mirror of the SSL rule below: the bounce candle must itself be
+                                # bullish (or wick above the prior candle's open). A bearish candle
+                                # whose wick merely pokes above the prior close is continuation, not
+                                # a bounce (Oct 23 NQ 05:00 @ 29229.00).
                                 if (
                                         c_15[k_15 - 1] < o_15[k_15 - 1]
+                                        and (c_15[k_15] > o_15[k_15] or h_15[k_15] > o_15[k_15 - 1])
                                         and h_15[k_15] > c_15[k_15 - 1]
                                         and h_15[k_15] >= h_15[k_15 + 1]
                                         and h_15[k_15] > h_15[k_15 + 2]
@@ -1743,6 +1747,22 @@ class BacktestEngine:
         sec_trend_fast = self._prepare_fast_trend_lookup(sec_struct_df_by_tf)
 
         # Monotonic schedule for active SMT events (100% equivalent to is_smt_active_at)
+        # A recreated SMT (4h: leading index printed a new extreme while the lagging index still
+        # never took its reference) replaces the earlier versions of the same SMT from the moment it
+        # forms; before that moment the earlier version stays visible, so there is no lookahead.
+        def _smt_chain_key(ev: Dict[str, Any]) -> Tuple[Any, ...]:
+            return (
+                ev.get("type"), str(ev.get("timeframe", "")),
+                round(float(ev.get("swept_level", 0.0)), 2), str(ev.get("swept_time")),
+            )
+
+        recreated_at_ns: Dict[Tuple[Any, ...], List[int]] = {}
+        for ev in smt_events:
+            if ev.get("is_recreation"):
+                recreated_at_ns.setdefault(_smt_chain_key(ev), []).append(
+                    _ts_to_ns(ev.get("recreated_at") or ev["time"])
+                )
+
         smt_schedule: List[Tuple[int, int, int, Dict[str, Any]]] = []
         for orig_idx, smt in enumerate(smt_events):
             conf_time = smt.get("confirmation_close_time", smt.get("confirmation_time"))
@@ -1757,6 +1777,12 @@ class BacktestEngine:
                 res_ns = _ts_to_ns(res_time)
                 if res_ns < end_excl_ns:
                     end_excl_ns = res_ns
+            later_versions = [
+                r_ns for r_ns in recreated_at_ns.get(_smt_chain_key(smt), ())
+                if r_ns > _ts_to_ns(smt.get("recreated_at") or smt["time"])
+            ]
+            if later_versions and min(later_versions) < end_excl_ns:
+                end_excl_ns = min(later_versions)
             if conf_ns < end_excl_ns:
                 smt_schedule.append((conf_ns, orig_idx, end_excl_ns, smt))
         smt_schedule.sort(key=lambda x: (x[0], x[1]))

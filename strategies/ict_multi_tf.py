@@ -108,6 +108,11 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
 
         self.skipped_setups: List[Dict[str, Any]] = []
         self.daily_diagnostics: Dict[str, List[str]] = {}
+        # (date, direction, FullTP price) -> time the distant counter-trend filter rejected it.
+        self._distant_fade_rejections: Dict[Tuple[str, str, float], str] = {}
+        # Every intraday post-open SMT seen per day (active SMTs drop out once respected or
+        # invalidated, but they still count as a manipulation that happened in the session).
+        self._session_smt_log: Dict[str, Dict[str, Tuple[pd.Timestamp, str]]] = {}
         self.daily_window_summary: Dict[str, Dict[str, Any]] = {}
         self._trades_taken_by_date: Dict[Any, int] = {}
 
@@ -706,6 +711,13 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
             if d_str and d_str not in summary["smt_descriptions"]:
                 summary["smt_descriptions"].append(d_str)
 
+        session_log = self._session_smt_log.setdefault(date_str, {})
+        for ev in ctx.recent_smt_events:
+            if ev.get("is_intraday_post_open", False) and ev["time"].strftime("%Y-%m-%d") == date_str:
+                bias = "Bullish" if "BULLISH" in str(ev.get("type", "")).upper() else "Bearish"
+                conf_t = pd.Timestamp(ev.get("confirmation_close_time", ev["time"]))
+                session_log.setdefault(ev.get("description", "") or f"{bias}{ev['time']}", (conf_t, bias))
+
         if self._trades_taken_by_date.get(trade_date, 0) >= self.max_trades_per_day:
             return
 
@@ -906,10 +918,24 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
                 htf_aligned_count=htf_aligned_count,
                 target_info=target_info,
             )
+            fade_key = (date_str, direction, round(float(target_info["price"]), 2))
             if distant_fade_reason is not None:
+                self._distant_fade_rejections.setdefault(fade_key, t_hm)
                 self._log_diagnostic(
                     date_str,
                     f"[{t_hm}] {direction} ({trigger_desc}, {retrace_type}, SL={sl_price:.2f} [{sl_anchor_str}]) -> Rejected: {distant_fade_reason}",
+                )
+                continue
+            # A counter-trend SMT reversal already judged too far from its target cannot become
+            # valid by re-triggering later at a WORSE price toward the same target: the lower RR is
+            # only chasing (Oct 12 NQ: 10:15 rejected at 3.37R, 10:19 re-trigger at 2.79R).
+            if retrace_type == "SMT_REVERSAL_MODEL" and fade_key in self._distant_fade_rejections:
+                self._log_diagnostic(
+                    date_str,
+                    f"[{t_hm}] {direction} ({trigger_desc}, {retrace_type}, SL={sl_price:.2f} [{sl_anchor_str}]) -> Rejected: "
+                    f"Counter-trend SMT reversal toward {target_info['target_type']} was already rejected at "
+                    f"{self._distant_fade_rejections[fade_key]} as too distant; a later trigger only chases the same "
+                    f"target at a worse price ({target_info['rr']:.2f}R now).",
                 )
                 continue
 
@@ -928,6 +954,24 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
                 self._log_diagnostic(
                     date_str,
                     f"[{t_hm}] {direction} ({trigger_desc}, {retrace_type}) -> Rejected: {dual_index_msg}",
+                )
+                continue
+
+            weaker_index_msg = self.experience.check_weaker_index_smt_reversal(
+                direction=direction,
+                retrace_type=retrace_type,
+                htf_trends=(t_4h, t_1h, t_15m),
+                sec_htf_trends=(sec_4h, sec_1h, sec_15m),
+                symbol=ctx.symbol,
+                dir_intraday_smts=[
+                    ev for ev in (bull_smts if direction == "LONG" else bear_smts)
+                    if ev.get("is_intraday_post_open", False)
+                ],
+            )
+            if weaker_index_msg is not None:
+                self._log_diagnostic(
+                    date_str,
+                    f"[{t_hm}] {direction} ({trigger_desc}, {retrace_type}) -> Rejected: {weaker_index_msg}",
                 )
                 continue
 
@@ -999,6 +1043,18 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
                     date_str,
                     f"[{t_hm}] {direction} @ {fill_price:.2f} ({trigger_desc}, {retrace_type}, SL={sl_price:.2f} [{sl_anchor_str}], Target={target_info['target_type']}) "
                     f"-> Rejected: Graded {grade} (Score {score}/10) < min_grade '{self.min_grade}' | Cons: {'; '.join(cons)}",
+                )
+                continue
+
+            # Session-level stand-aside, checked last: it only replaces an otherwise valid trade.
+            two_sided_msg = self.experience.check_two_sided_session(
+                [v for v in self._session_smt_log.get(date_str, {}).values() if v[0] <= ctx.timestamp]
+            )
+            if two_sided_msg is not None:
+                self._log_diagnostic(
+                    date_str,
+                    f"[{t_hm}] {direction} @ {fill_price:.2f} ({trigger_desc}, {retrace_type}, SL={sl_price:.2f} "
+                    f"[{sl_anchor_str}], Target={target_info['target_type']}, Grade {grade}) -> Rejected: {two_sided_msg}",
                 )
                 continue
 

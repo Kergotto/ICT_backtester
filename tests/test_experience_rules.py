@@ -62,6 +62,56 @@ def test_no_retrace_rule_accepts_session_liquidity_but_not_premarket_smt():
     assert not ok
 
 
+def test_weaker_index_block_rejects_sweeping_index_when_companion_leads():
+    # Oct 19: ES swept London SSL while NQ held; NQ 1H/15m bullish, ES 0/3 -> long belongs on NQ.
+    layer = ICTExperienceLayer(ExperienceConfig.full())
+    msg = layer.check_weaker_index_smt_reversal(
+        "LONG", "SMT_REVERSAL_MODEL",
+        ("BEARISH", "BEARISH", "BEARISH"), ("BEARISH", "BULLISH", "BULLISH"),
+        "ES", [{"sweep_asset": "ES"}],
+    )
+    assert msg is not None and "NQ is the leader" in msg
+
+
+def test_weaker_index_block_allows_trading_the_index_that_held():
+    # Oct 13: NQ swept the highs while ES held -> ES short is the SMT leader and passes.
+    layer = ICTExperienceLayer(ExperienceConfig.full())
+    assert layer.check_weaker_index_smt_reversal(
+        "SHORT", "SMT_REVERSAL_MODEL",
+        ("BULLISH", "BULLISH", "BULLISH"), ("BEARISH", "BEARISH", "BULLISH"),
+        "ES", [{"sweep_asset": "NQ"}, {"sweep_asset": "NQ"}],
+    ) is None
+    # Non-reversal models and the pure strategy are untouched.
+    assert layer.check_weaker_index_smt_reversal(
+        "LONG", "5M_FVG_RETRACE",
+        ("BEARISH",) * 3, ("BULLISH",) * 3, "ES", [{"sweep_asset": "ES"}],
+    ) is None
+    pure = ICTExperienceLayer(ExperienceConfig.pure_strategy())
+    assert pure.check_weaker_index_smt_reversal(
+        "LONG", "SMT_REVERSAL_MODEL",
+        ("BEARISH",) * 3, ("BULLISH",) * 3, "ES", [{"sweep_asset": "ES"}],
+    ) is None
+
+
+def _ts(hm):
+    return pd.Timestamp(f"2026-10-23 {hm}", tz=TZ)
+
+
+def test_two_sided_session_allows_single_manipulation_flip():
+    # Normal model: manipulation one way, then the real move (e.g. Oct 13, Sep 29).
+    layer = ICTExperienceLayer(ExperienceConfig.full())
+    assert layer.check_two_sided_session([(_ts("09:36"), "Bullish"), (_ts("09:50"), "Bearish")]) is None
+
+
+def test_two_sided_session_rejects_repeated_flips():
+    # Oct 23: bull 09:56 -> bear 10:06 -> bull 10:08 before the 10:21 long.
+    layer = ICTExperienceLayer(ExperienceConfig.full())
+    seq = [(_ts("09:56"), "Bullish"), (_ts("10:06"), "Bearish"), (_ts("10:08"), "Bullish"), (_ts("10:21"), "Bullish")]
+    msg = layer.check_two_sided_session(seq)
+    assert msg is not None and "flipped 2 times" in msg
+    assert ICTExperienceLayer(ExperienceConfig.pure_strategy()).check_two_sided_session(seq) is None
+
+
 def _entry(price, created, revived, first_touch=None):
     pool = LiquidityPool(
         pool_type="BSL", lower_bound=price - 0.25, upper_bound=price + 0.25,

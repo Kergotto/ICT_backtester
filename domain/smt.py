@@ -192,6 +192,31 @@ def detect_htf_swings(df_htf: pd.DataFrame) -> List[Dict[str, Any]]:
     return swings
 
 
+def _two_candle_swings_at_extreme(df_htf: pd.DataFrame) -> List[Dict[str, Any]]:
+    """
+    Canonical 2-candle swings (bullish -> bearish = swing high, bearish -> bullish = swing low,
+    extreme = the higher / lower wick of the pair), stamped on the candle that printed that
+    extreme. Used for 4h SMTs so a reference exists only where a real swing formed, e.g. Oct 7
+    18:00 (ES) / 22:00 (NQ), while NQ's Oct 8 06:00 -> 10:00 (bearish -> bearish) is no swing.
+    """
+    if len(df_htf) < 2:
+        return []
+    times = df_htf.index
+    highs = df_htf["high"].to_numpy(dtype=float)
+    lows = df_htf["low"].to_numpy(dtype=float)
+    pos = {t: i for i, t in enumerate(times)}
+    out: List[Dict[str, Any]] = []
+    for sw in detect_swings(df_htf):
+        i = pos[sw["time"]]
+        if sw["type"] == "SwingHigh":
+            k = i - 1 if highs[i - 1] > highs[i] else i
+        else:
+            k = i - 1 if lows[i - 1] < lows[i] else i
+        out.append({"type": sw["type"], "time": times[k], "price": float(sw["price"])})
+    out.sort(key=lambda x: x["time"])
+    return out
+
+
 def _augment_4h_leg_origin_swings(df_4h: pd.DataFrame, base_swings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     if len(df_4h) < 3:
         return base_swings
@@ -321,9 +346,10 @@ def _get_htf_companion_swing_ns(
     htf_min: int,
     is_high: bool,
     primary_swing_times_ns_set: Optional[set] = None,
+    allow_bar_fallback: bool = True,
 ) -> Optional[Tuple[int, Dict[str, Any]]]:
     n_other = len(other_times_ns)
-    if htf_min >= 60 and n_other > 1:
+    if allow_bar_fallback and htf_min >= 60 and n_other > 1:
         k = bisect.bisect_left(other_times_ns, target_ns)
         if k < n_other - 1 and other_times_ns[k] == target_ns:
             if is_high and other_extreme_arr[k] > other_extreme_arr[k + 1]:
@@ -833,9 +859,12 @@ def detect_smt_divergence(
     ltf_label = str(cfg["ltf_label"])
     sync_bars = int(cfg["sync_bars"])
 
+    # 4h SMTs compare genuine 2-candle swings that exist on BOTH indices (the companion must be a
+    # swing too, not just any candle). Synthetic "leg-origin" candles produced phantom references
+    # such as the Oct 7 02:00 "high" behind the old Oct 12 02:00 4h SMT.
     if htf_min == 240:
-        es_swings = _augment_4h_leg_origin_swings(df_es, es_swings)
-        nq_swings = _augment_4h_leg_origin_swings(df_nq, nq_swings)
+        es_swings = _two_candle_swings_at_extreme(df_es)
+        nq_swings = _two_candle_swings_at_extreme(df_nq)
 
     if htf_min > 1 and df_es_1m is not None and df_nq_1m is not None and not df_es_1m.empty and not df_nq_1m.empty:
         if ltf_rule == "1min":
@@ -989,6 +1018,7 @@ def detect_smt_divergence(
     ltf_close_offset = pd.Timedelta(minutes=ltf_close_offset_min)
     ltf_close_offset_ns = ltf_close_offset_min * _MIN_NS
     seen_confirmations = set()
+    seen_sweeps = set()
 
     bisect_left = bisect.bisect_left
     bisect_right = bisect.bisect_right
@@ -1044,7 +1074,11 @@ def detect_smt_divergence(
         prior_idx = bisect_left(es_high_ns, sweep_start_ns)
         lo_prior = prior_idx - 15 if prior_idx > 15 else 0
 
-        for p_idx in range(prior_idx - 1, lo_prior - 1, -1):
+        p_seq = [(p, False) for p in range(prior_idx - 1, lo_prior - 1, -1)]
+        if htf_min == 240:
+            # Second pass: a recreated SMT is only used when no SMT on an untaken reference exists.
+            p_seq += [(p, True) for p in range(prior_idx - 1, lo_prior - 1, -1)]
+        for p_idx, allow_recreation in p_seq:
             prev_es_ns = es_high_ns[p_idx]
             if (sweep_start_ns - prev_es_ns) < min_sep_ns:
                 continue
@@ -1056,6 +1090,7 @@ def detect_smt_divergence(
                 prev_es['time'], prev_es_ns, nq_highs, nq_high_ns, nq_times_ns, nq_high_arr,
                 max_diff_ns=sync_ns, htf_min=htf_min, is_high=True,
                 primary_swing_times_ns_set=es_high_ns_set,
+                allow_bar_fallback=(htf_min != 240),
             )
             if comp is None:
                 continue
@@ -1073,6 +1108,8 @@ def detect_smt_divergence(
 
             es_max_in_win = c_es_price
             nq_max_in_win = c_nq_price
+            es_retaken = None
+            nq_retaken = None
 
             if has_es_ohlc:
                 es_p_idx = bisect_left(es_times_ns, prev_es_ns)
@@ -1081,7 +1118,9 @@ def detect_smt_divergence(
                 if es_win_end > n_es_bars:
                     es_win_end = n_es_bars
                 if es_win_start > es_p_idx + 2 and es_high_arr[es_p_idx + 2:es_win_start].max() > prev_es_price:
-                    continue
+                    if htf_min != 240:
+                        continue
+                    es_retaken = float(es_high_arr[es_p_idx + 2:es_win_start].max())
                 if es_win_end > es_win_start:
                     w_max = float(es_high_arr[es_win_start:es_win_end].max())
                     if w_max > es_max_in_win:
@@ -1094,7 +1133,9 @@ def detect_smt_divergence(
                 if nq_win_end > n_nq_bars:
                     nq_win_end = n_nq_bars
                 if nq_win_start > nq_p_idx + 2 and nq_high_arr[nq_p_idx + 2:nq_win_start].max() > prev_nq_price:
-                    continue
+                    if htf_min != 240:
+                        continue
+                    nq_retaken = float(nq_high_arr[nq_p_idx + 2:nq_win_start].max())
                 if nq_win_end > nq_win_start:
                     w_max = float(nq_high_arr[nq_win_start:nq_win_end].max())
                     if w_max > nq_max_in_win:
@@ -1102,6 +1143,28 @@ def detect_smt_divergence(
 
             es_swept_bsl = (c_es_price > prev_es_price) and (nq_max_in_win < prev_nq_price)
             nq_swept_bsl = (c_nq_price > prev_nq_price) and (es_max_in_win < prev_es_price)
+            # 4h SMT recreation: the leading index may already have traded above its reference
+            # high earlier, as long as the lagging index NEVER took its own reference. Every new
+            # extreme beyond everything printed since the reference recreates the SMT (Oct 12:
+            # ES kept making higher highs above its Oct 8 high while NQ stayed below 31369.75).
+            if es_swept_bsl and (
+                    nq_retaken is not None
+                    or (es_retaken is not None and c_es_price <= es_retaken)
+            ):
+                es_swept_bsl = False
+            if nq_swept_bsl and (
+                    es_retaken is not None
+                    or (nq_retaken is not None and c_nq_price <= nq_retaken)
+            ):
+                nq_swept_bsl = False
+            is_recreation = (es_retaken is not None and es_swept_bsl) or (nq_retaken is not None and nq_swept_bsl)
+            if is_recreation != allow_recreation and (es_swept_bsl or nq_swept_bsl):
+                continue
+            # Only an SMT that already formed on this same reference pair can be recreated.
+            if (es_swept_bsl or nq_swept_bsl) and not is_recreation:
+                seen_sweeps.add(('Bearish_SMT', prev_es_ns, prev_nq_ns))
+            if is_recreation and ('Bearish_SMT', prev_es_ns, prev_nq_ns) not in seen_sweeps:
+                continue
 
             if not (es_swept_bsl or nq_swept_bsl):
                 continue
@@ -1113,6 +1176,25 @@ def detect_smt_divergence(
                     creation_time, creation_ns = c_nq_time, c_nq_ns
             else:
                 creation_time, creation_ns = max_cand_time, max_cand_ns
+            sweep_px_es, sweep_px_nq = c_es_price, c_nq_price
+            recreated_at = None
+            if is_recreation:
+                # The recreated SMT is anchored on the highest high printed so far (e.g. ES 7887.00 at
+                # Oct 11 22:00); the confirmation search still runs from this candidate bar.
+                if es_swept_bsl:
+                    k_ext = es_win_start + int(np.argmax(es_high_arr[es_win_start:es_win_end]))
+                    sweep_px_es = float(es_high_arr[k_ext])
+                    creation_time, creation_ns = es_times_list[k_ext], es_times_ns[k_ext]
+                    r_times_ns, r_times, r_arr = res_es_times_ns, res_es_times_list, res_es_high
+                else:
+                    k_ext = nq_win_start + int(np.argmax(nq_high_arr[nq_win_start:nq_win_end]))
+                    sweep_px_nq = float(nq_high_arr[k_ext])
+                    creation_time, creation_ns = df_nq.index[k_ext], nq_times_ns[k_ext]
+                    r_times_ns, r_times, r_arr = res_nq_times_ns, res_nq_times_list, res_nq_high
+                # Exact 1m moment the new extreme printed: the earlier version is replaced from here.
+                i0 = bisect_left(r_times_ns, creation_ns)
+                i1 = bisect_left(r_times_ns, creation_ns + htf_min * _MIN_NS)
+                recreated_at = r_times[i0 + int(np.argmax(r_arr[i0:i1]))] if i1 > i0 else creation_time
 
             if htf_min == 1:
                 ltf_anchor_time, ltf_anchor_ns = creation_time, creation_ns
@@ -1258,6 +1340,8 @@ def detect_smt_divergence(
 
             if not disrespected and confirm_time is not None:
                 dedup_key = ('Bearish_SMT', prev_es_ns, prev_nq_ns)
+                if is_recreation:
+                    dedup_key = dedup_key + (round(float(sweep_px_es if es_swept_bsl else sweep_px_nq), 2),)
                 if dedup_key in seen_confirmations:
                     break
                 seen_confirmations.add(dedup_key)
@@ -1354,14 +1438,14 @@ def detect_smt_divergence(
                     desc = (
                         f"[{creation_time.strftime('%m-%d %H:%M')}] Bearish SMT ({timeframe}): "
                         f"ES swept BSL {prev_es_price:.2f} (from {prev_es['time'].strftime('%m-%d %H:%M')}) "
-                        f"to {c_es_price:.2f}, while NQ held below {prev_nq_price:.2f} (from {prev_nq['time'].strftime('%m-%d %H:%M')}) "
+                        f"to {sweep_px_es:.2f}, while NQ held below {prev_nq_price:.2f} (from {prev_nq['time'].strftime('%m-%d %H:%M')}) "
                         f"--> {ltf_label} {confirm_kind} on {confirm_asset} at [{conf_close_time.strftime('%m-%d %H:%M')}] (< {confirm_level:.2f}) {status_tag}"
                     )
                 else:
                     desc = (
                         f"[{creation_time.strftime('%m-%d %H:%M')}] Bearish SMT ({timeframe}): "
                         f"NQ swept BSL {prev_nq_price:.2f} (from {prev_nq['time'].strftime('%m-%d %H:%M')}) "
-                        f"to {c_nq_price:.2f}, while ES held below {prev_es_price:.2f} (from {prev_es['time'].strftime('%m-%d %H:%M')}) "
+                        f"to {sweep_px_nq:.2f}, while ES held below {prev_es_price:.2f} (from {prev_es['time'].strftime('%m-%d %H:%M')}) "
                         f"--> {ltf_label} {confirm_kind} on {confirm_asset} at [{conf_close_time.strftime('%m-%d %H:%M')}] (< {confirm_level:.2f}) {status_tag}"
                     )
 
@@ -1386,11 +1470,13 @@ def detect_smt_divergence(
                     'swept_level': prev_es_price if es_swept_bsl else prev_nq_price,
                     'sweep_asset': 'ES' if es_swept_bsl else 'NQ',
                     'swept_time': prev_es['time'] if es_swept_bsl else prev_nq['time'],
-                    'sweep_extreme': float(c_es_price) if es_swept_bsl else float(c_nq_price),
+                    'sweep_extreme': float(sweep_px_es) if es_swept_bsl else float(sweep_px_nq),
                     'timeframe': timeframe,
                     'confirmation_timeframe': ltf_label,
                     'confirmation_asset': confirm_asset,
                     'is_intraday_post_open': is_intraday_post_open,
+                    'is_recreation': is_recreation,
+                    'recreated_at': recreated_at,
                     'description': desc
                 })
                 break
@@ -1409,7 +1495,11 @@ def detect_smt_divergence(
         prior_idx = bisect_left(es_low_ns, sweep_start_ns)
         lo_prior = prior_idx - 15 if prior_idx > 15 else 0
 
-        for p_idx in range(prior_idx - 1, lo_prior - 1, -1):
+        p_seq = [(p, False) for p in range(prior_idx - 1, lo_prior - 1, -1)]
+        if htf_min == 240:
+            # Second pass: a recreated SMT is only used when no SMT on an untaken reference exists.
+            p_seq += [(p, True) for p in range(prior_idx - 1, lo_prior - 1, -1)]
+        for p_idx, allow_recreation in p_seq:
             prev_es_ns = es_low_ns[p_idx]
             if (sweep_start_ns - prev_es_ns) < min_sep_ns:
                 continue
@@ -1421,6 +1511,7 @@ def detect_smt_divergence(
                 prev_es['time'], prev_es_ns, nq_lows, nq_low_ns, nq_times_ns, nq_low_arr,
                 max_diff_ns=sync_ns, htf_min=htf_min, is_high=False,
                 primary_swing_times_ns_set=es_low_ns_set,
+                allow_bar_fallback=(htf_min != 240),
             )
             if comp is None:
                 continue
@@ -1438,6 +1529,8 @@ def detect_smt_divergence(
 
             es_min_in_win = c_es_price
             nq_min_in_win = c_nq_price
+            es_retaken = None
+            nq_retaken = None
 
             if has_es_ohlc:
                 es_p_idx = bisect_left(es_times_ns, prev_es_ns)
@@ -1446,7 +1539,9 @@ def detect_smt_divergence(
                 if es_win_end > n_es_bars:
                     es_win_end = n_es_bars
                 if es_win_start > es_p_idx + 2 and es_low_arr[es_p_idx + 2:es_win_start].min() < prev_es_price:
-                    continue
+                    if htf_min != 240:
+                        continue
+                    es_retaken = float(es_low_arr[es_p_idx + 2:es_win_start].min())
                 if es_win_end > es_win_start:
                     w_min = float(es_low_arr[es_win_start:es_win_end].min())
                     if w_min < es_min_in_win:
@@ -1459,7 +1554,9 @@ def detect_smt_divergence(
                 if nq_win_end > n_nq_bars:
                     nq_win_end = n_nq_bars
                 if nq_win_start > nq_p_idx + 2 and nq_low_arr[nq_p_idx + 2:nq_win_start].min() < prev_nq_price:
-                    continue
+                    if htf_min != 240:
+                        continue
+                    nq_retaken = float(nq_low_arr[nq_p_idx + 2:nq_win_start].min())
                 if nq_win_end > nq_win_start:
                     w_min = float(nq_low_arr[nq_win_start:nq_win_end].min())
                     if w_min < nq_min_in_win:
@@ -1467,6 +1564,25 @@ def detect_smt_divergence(
 
             es_swept_ssl = (c_es_price < prev_es_price) and (nq_min_in_win > prev_nq_price)
             nq_swept_ssl = (c_nq_price < prev_nq_price) and (es_min_in_win > prev_es_price)
+            # 4h SMT recreation (mirror of the bearish rule).
+            if es_swept_ssl and (
+                    nq_retaken is not None
+                    or (es_retaken is not None and c_es_price >= es_retaken)
+            ):
+                es_swept_ssl = False
+            if nq_swept_ssl and (
+                    es_retaken is not None
+                    or (nq_retaken is not None and c_nq_price >= nq_retaken)
+            ):
+                nq_swept_ssl = False
+            is_recreation = (es_retaken is not None and es_swept_ssl) or (nq_retaken is not None and nq_swept_ssl)
+            if is_recreation != allow_recreation and (es_swept_ssl or nq_swept_ssl):
+                continue
+            # Only an SMT that already formed on this same reference pair can be recreated.
+            if (es_swept_ssl or nq_swept_ssl) and not is_recreation:
+                seen_sweeps.add(('Bullish_SMT', prev_es_ns, prev_nq_ns))
+            if is_recreation and ('Bullish_SMT', prev_es_ns, prev_nq_ns) not in seen_sweeps:
+                continue
 
             if not (es_swept_ssl or nq_swept_ssl):
                 continue
@@ -1478,6 +1594,22 @@ def detect_smt_divergence(
                     creation_time, creation_ns = c_nq_time, c_nq_ns
             else:
                 creation_time, creation_ns = max_cand_time, max_cand_ns
+            sweep_px_es, sweep_px_nq = c_es_price, c_nq_price
+            recreated_at = None
+            if is_recreation:
+                if es_swept_ssl:
+                    k_ext = es_win_start + int(np.argmin(es_low_arr[es_win_start:es_win_end]))
+                    sweep_px_es = float(es_low_arr[k_ext])
+                    creation_time, creation_ns = es_times_list[k_ext], es_times_ns[k_ext]
+                    r_times_ns, r_times, r_arr = res_es_times_ns, res_es_times_list, res_es_low
+                else:
+                    k_ext = nq_win_start + int(np.argmin(nq_low_arr[nq_win_start:nq_win_end]))
+                    sweep_px_nq = float(nq_low_arr[k_ext])
+                    creation_time, creation_ns = df_nq.index[k_ext], nq_times_ns[k_ext]
+                    r_times_ns, r_times, r_arr = res_nq_times_ns, res_nq_times_list, res_nq_low
+                i0 = bisect_left(r_times_ns, creation_ns)
+                i1 = bisect_left(r_times_ns, creation_ns + htf_min * _MIN_NS)
+                recreated_at = r_times[i0 + int(np.argmin(r_arr[i0:i1]))] if i1 > i0 else creation_time
 
             if htf_min == 1:
                 ltf_anchor_time, ltf_anchor_ns = creation_time, creation_ns
@@ -1623,6 +1755,8 @@ def detect_smt_divergence(
 
             if not disrespected and confirm_time is not None:
                 dedup_key = ('Bullish_SMT', prev_es_ns, prev_nq_ns)
+                if is_recreation:
+                    dedup_key = dedup_key + (round(float(sweep_px_es if es_swept_ssl else sweep_px_nq), 2),)
                 if dedup_key in seen_confirmations:
                     break
                 seen_confirmations.add(dedup_key)
@@ -1719,14 +1853,14 @@ def detect_smt_divergence(
                     desc = (
                         f"[{creation_time.strftime('%m-%d %H:%M')}] Bullish SMT ({timeframe}): "
                         f"ES swept SSL {prev_es_price:.2f} (from {prev_es['time'].strftime('%m-%d %H:%M')}) "
-                        f"to {c_es_price:.2f}, while NQ held above {prev_nq_price:.2f} (from {prev_nq['time'].strftime('%m-%d %H:%M')}) "
+                        f"to {sweep_px_es:.2f}, while NQ held above {prev_nq_price:.2f} (from {prev_nq['time'].strftime('%m-%d %H:%M')}) "
                         f"--> {ltf_label} {confirm_kind} on {confirm_asset} at [{conf_close_time.strftime('%m-%d %H:%M')}] (> {confirm_level:.2f}) {status_tag}"
                     )
                 else:
                     desc = (
                         f"[{creation_time.strftime('%m-%d %H:%M')}] Bullish SMT ({timeframe}): "
                         f"NQ swept SSL {prev_nq_price:.2f} (from {prev_nq['time'].strftime('%m-%d %H:%M')}) "
-                        f"to {c_nq_price:.2f}, while ES held above {prev_es_price:.2f} (from {prev_es['time'].strftime('%m-%d %H:%M')}) "
+                        f"to {sweep_px_nq:.2f}, while ES held above {prev_es_price:.2f} (from {prev_es['time'].strftime('%m-%d %H:%M')}) "
                         f"--> {ltf_label} {confirm_kind} on {confirm_asset} at [{conf_close_time.strftime('%m-%d %H:%M')}] (> {confirm_level:.2f}) {status_tag}"
                     )
 
@@ -1751,11 +1885,13 @@ def detect_smt_divergence(
                     'swept_level': prev_es_price if es_swept_ssl else prev_nq_price,
                     'sweep_asset': 'ES' if es_swept_ssl else 'NQ',
                     'swept_time': prev_es['time'] if es_swept_ssl else prev_nq['time'],
-                    'sweep_extreme': float(c_es_price) if es_swept_ssl else float(c_nq_price),
+                    'sweep_extreme': float(sweep_px_es) if es_swept_ssl else float(sweep_px_nq),
                     'timeframe': timeframe,
                     'confirmation_timeframe': ltf_label,
                     'confirmation_asset': confirm_asset,
                     'is_intraday_post_open': is_intraday_post_open,
+                    'is_recreation': is_recreation,
+                    'recreated_at': recreated_at,
                     'description': desc
                 })
                 break

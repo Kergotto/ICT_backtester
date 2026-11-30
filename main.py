@@ -44,6 +44,7 @@ FOCUS_AUDIT_DATES: Optional[List[str]] = [
 # Non-focus dates under audit
 NON_FOCUS_AUDIT_DATES: List[str] = [
     "2026-09-29",
+    "2026-09-30",
     "2026-10-05",
     "2026-10-07",
     "2026-10-09",

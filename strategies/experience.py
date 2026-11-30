@@ -41,6 +41,9 @@ class ExperienceConfig:
     # No-proper-retrace (1M_COUNTER_BOS_ONLY) entries are an exception: they stay Grade A
     # only when an intraday SMT raided >= 15m liquidity (15m pools formed before 09:30).
     enable_no_retrace_smt_quality: bool = True
+    # Stand aside once the session's post-open SMT bias has flipped twice or more
+    # (two-sided manipulation / consolidation instead of one manipulation then the move).
+    enable_two_sided_session_filter: bool = True
 
     @classmethod
     def full(cls) -> "ExperienceConfig":
@@ -60,6 +63,7 @@ class ExperienceConfig:
             enable_dual_index_5m_alignment=False,
             enable_fvg_continuation_invalidation=False,
             enable_no_retrace_smt_quality=False,
+            enable_two_sided_session_filter=False,
         )
 
 
@@ -598,6 +602,44 @@ class ICTExperienceLayer:
             )
         return None
 
+    def check_weaker_index_smt_reversal(
+            self,
+            direction: str,
+            retrace_type: str,
+            htf_trends: Tuple[str, str, str],
+            sec_htf_trends: Tuple[str, str, str],
+            symbol: str,
+            dir_intraday_smts: List[Dict[str, Any]],
+    ) -> Optional[str]:
+        """
+        Weaker-index block for `SMT_REVERSAL_MODEL`: when the companion index has MORE of its
+        4H/1H/15m trends aligned with the trade direction AND the companion is the index that
+        HELD in every post-open SMT behind the reversal (the primary was the one that swept),
+        the companion leads on both structure and SMT, so the trade belongs on the companion
+        after its own structure break.
+
+        Oct 19 ES long (ES swept London SSL, NQ held; NQ 1H/15m bullish vs ES 0/3) is rejected;
+        Oct 13 ES short and Sep 29 NQ long trade the index that held and pass.
+        Zero lookahead: trends come from closed candles and SMTs are confirmed and active now.
+        """
+        if not self.config.enable_cross_index_exclusivity:
+            return None
+        wanted_bias = "BULLISH" if direction == "LONG" else "BEARISH"
+        if retrace_type == "SMT_REVERSAL_MODEL" and dir_intraday_smts:
+            own = sum(1 for b in htf_trends if b == wanted_bias)
+            comp = sum(1 for b in sec_htf_trends if b == wanted_bias)
+            primary_swept_all = all(ev.get("sweep_asset") == symbol for ev in dir_intraday_smts)
+            if comp > own and primary_swept_all:
+                fmt = lambda t: "/".join(f"{lbl}={v}" for lbl, v in zip(("4H", "1H", "15m"), t))
+                companion = "NQ" if symbol == "ES" else "ES"
+                return (
+                    f"Weaker-index block: {companion} is the leader for this {direction} - it held while "
+                    f"{symbol} swept the liquidity in every post-open {wanted_bias.title()} SMT, and its HTF "
+                    f"structure is stronger ({comp}/3 {wanted_bias} vs {own}/3; {companion} {fmt(sec_htf_trends)}, "
+                    f"{symbol} {fmt(htf_trends)}). The {direction} belongs on {companion} after its own structure break."
+                )
+        return None
+
     def check_dual_index_5m_alignment(
             self,
             direction: str,
@@ -651,6 +693,40 @@ class ICTExperienceLayer:
             f"Dual-index 5m misalignment: primary 5m is {trend_5m} but companion index 5m is "
             f"{sec_trend_5m} (out of sync since {since_str}), and no {wanted_bias.title()} SMT formed "
             f"after the desync was confirmed on {symbol} (5m continuation requires BOTH ES and NQ 5m {wanted_bias})."
+        )
+
+    TWO_SIDED_MAX_FLIPS = 1
+
+    def check_two_sided_session(
+            self,
+            session_smts: List[Tuple[pd.Timestamp, str]],
+    ) -> Optional[str]:
+        """
+        Two-sided session filter (experience rule).
+
+        `session_smts` holds (confirmation_time, "Bullish"/"Bearish") for every intraday
+        post-09:30 SMT confirmed so far today. One flip of SMT bias is the normal model
+        (manipulation one way, then the real move). Once bias has flipped twice or more,
+        the market has manipulated both sides and is consolidating inside the NY range,
+        so any further entry is a coin-flip and the day is called.
+
+        Oct 23 (bear 09:35 -> bull 09:56 -> bear 10:06 -> bull 10:08: 3 flips) and Oct 27
+        (bear -> bull -> bear: 2 flips) are rejected; every journal trade had <= 1 flip.
+        Zero lookahead: only SMTs whose confirmation candle has closed are listed.
+        """
+        if not self.config.enable_two_sided_session_filter or not session_smts:
+            return None
+        seq: List[Tuple[str, pd.Timestamp]] = []
+        for conf_t, bias in sorted(session_smts, key=lambda x: x[0]):
+            if not seq or seq[-1][0] != bias:
+                seq.append((bias, conf_t))
+        flips = len(seq) - 1
+        if flips <= self.TWO_SIDED_MAX_FLIPS:
+            return None
+        path = " -> ".join(f"{b} {t.strftime('%H:%M')}" for b, t in seq)
+        return (
+            f"Two-sided session: post-open SMT bias already flipped {flips} times ({path}); "
+            f"both sides have been manipulated inside the NY range, so the session is choppy - stand aside."
         )
 
     NO_RETRACE_TYPES = ("1M_COUNTER_BOS_ONLY",)
