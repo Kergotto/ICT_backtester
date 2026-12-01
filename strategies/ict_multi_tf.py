@@ -15,7 +15,6 @@ from strategies.experience import (
     GRADE_RANK,
     ExperienceConfig,
     ICTExperienceLayer,
-    grade_setup,
 )
 from strategies.trailing_stops import (
     BaseTrailingStopManager,
