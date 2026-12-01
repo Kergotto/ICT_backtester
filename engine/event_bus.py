@@ -146,6 +146,23 @@ def _drop_redundant_revived_pools(catalog: List[Dict[str, Any]], price_tol: floa
     return keep
 
 
+
+SMT_HISTORY_DAYS = 14  # covers the deepest SMT reference lookback (15 swings on 4h)
+
+
+def _with_smt_history(df: pd.DataFrame) -> pd.DataFrame:
+    """Prepend up to SMT_HISTORY_DAYS of pre-start lookback data (past bars only, no lookahead)."""
+    lb = getattr(df, "_htf_lookback_df", None)
+    if lb is None:
+        lb = df.attrs.get("htf_lookback_df")
+    if lb is None or lb.empty or df.empty:
+        return df
+    start = df.index[0]
+    hist = lb[(lb.index < start) & (lb.index >= start - pd.Timedelta(days=SMT_HISTORY_DAYS))]
+    if hist.empty:
+        return df
+    return pd.concat([hist[df.columns.intersection(hist.columns)], df])
+
 def _index_to_ns(idx: pd.DatetimeIndex) -> np.ndarray:
     if len(idx) == 0:
         return np.empty(0, dtype=np.int64)
@@ -1513,10 +1530,18 @@ class BacktestEngine:
                 smt_prof["session"] += pytime.perf_counter() - _t
 
                 if len(df_es_base) >= 30 and len(df_nq_base) >= 30:
+                    # 15m/1h/4h SMTs may reference swings from before the backtest start (the HTF
+                    # context already uses the lookback history). Without it, the first sessions
+                    # lose their references (Sep 30: NQ rewriting the Sep 28 highs, ES held below).
+                    df_es_hist = _with_smt_history(df_es_base)
+                    df_nq_hist = _with_smt_history(df_nq_base)
                     for smt_tf, smt_win in (("5min", 20), ("15min", 60), ("1h", 180), ("4h", 480)):
                         _tr = pytime.perf_counter()
-                        df_es_tf = resample_tv_timeframe(df_es_base, smt_tf)
-                        df_nq_tf = resample_tv_timeframe(df_nq_base, smt_tf)
+                        use_hist = smt_tf != "5min"
+                        df_es_src = df_es_hist if use_hist else df_es_base
+                        df_nq_src = df_nq_hist if use_hist else df_nq_base
+                        df_es_tf = resample_tv_timeframe(df_es_src, smt_tf)
+                        df_nq_tf = resample_tv_timeframe(df_nq_src, smt_tf)
                         if len(df_es_tf) >= 3 and len(df_nq_tf) >= 3:
                             sw_es_tf = detect_htf_swings(df_es_tf)
                             sw_nq_tf = detect_htf_swings(df_nq_tf)
@@ -1535,8 +1560,8 @@ class BacktestEngine:
                                     df_nq_tf,
                                     time_window_minutes=smt_win,
                                     timeframe=smt_tf,
-                                    df_es_1m=df_es_base,
-                                    df_nq_1m=df_nq_base,
+                                    df_es_1m=df_es_src,
+                                    df_nq_1m=df_nq_src,
                                 )
                             )
                             smt_prof[smt_tf] += pytime.perf_counter() - _td
@@ -1546,7 +1571,9 @@ class BacktestEngine:
                 _t = pytime.perf_counter()
                 deduped_smt: List[Dict[str, Any]] = []
                 by_sweep_sig: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
-                for ev in sorted(smt_events, key=lambda x: x.get("confirmation_close_time", x["time"])):
+                # Long-lookback (deep_ref) SMTs only fill sweeps nothing else caught: they are merged into,
+                # never displace, an SMT of the same sweep found within the normal lookback.
+                for ev in sorted(smt_events, key=lambda x: (bool(x.get("deep_ref")), x.get("confirmation_close_time", x["time"]))):
                     sig = (
                         ev.get("type"),
                         ev["time"].date(),
@@ -1561,6 +1588,26 @@ class BacktestEngine:
                     ev["all_timeframes"] = {str(ev.get("timeframe", ""))}
                     by_sweep_sig[sig] = ev
                     deduped_smt.append(ev)
+                # No duplicate SMTs: the same sweep (type, timeframe, sweeping index, sweep candle,
+                # extreme) measured from several reference swings is one SMT. A fresh SMT on an
+                # untaken reference beats a recreated one (same preference as the detector), then the
+                # newest reference replaces older ones (Oct 23 10:00 5m: 07:55 replaces 06:15).
+                # Session SMTs and long-lookback SMTs are separate events and are not touched here.
+                def _move_key(ev: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:
+                    if ev.get("session_label") or ev.get("deep_ref") or ev.get("swept_time") is None:
+                        return None
+                    return (ev.get("type"), str(ev.get("timeframe", "")), ev.get("sweep_asset"), ev["time"],
+                            round(float(ev.get("sweep_extreme", 0.0)), 2))
+                newest_ref: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+                for ev in deduped_smt:
+                    mk = _move_key(ev)
+                    if mk is None:
+                        continue
+                    kept = newest_ref.get(mk)
+                    rank = (not ev.get("is_recreation"), _ts_to_ns(pd.Timestamp(ev["swept_time"])))
+                    if kept is None or rank > (not kept.get("is_recreation"), _ts_to_ns(pd.Timestamp(kept["swept_time"]))):
+                        newest_ref[mk] = ev
+                deduped_smt = [ev for ev in deduped_smt if _move_key(ev) is None or newest_ref[_move_key(ev)] is ev]
                 smt_events = sorted(deduped_smt, key=lambda x: x["time"])
                 _annotate_smt_swept_liquidity(
                     smt_events,

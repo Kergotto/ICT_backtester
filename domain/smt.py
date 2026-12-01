@@ -16,6 +16,17 @@ from domain.fvg import track_fvgs, FairValueGap
 SMT_PENDING = "PENDING"
 SMT_CONFIRMED = "CONFIRMED"      # LTF MSS confirmed; setup is live and tradable
 SMT_RESPECTED = "RESPECTED"      # Opposing target low/high swept after confirmation (Done)
+
+# SMT recreation applies from 15m up (15m, 1h, 4h): while the lagging index has never taken its
+# reference, each new extreme on the leading index rewrites the SMT (Oct 12 4h; Sep 30 NQ
+# rewriting the Sep 28 12:15 high while ES never took 7786.25).
+SMT_RECREATION_MIN_TF = 15
+# Reference-swing lookback (number of prior swings scanned). 15m scans 60 swings so it covers the
+# same time horizon as 1h's 15 swings (4 x 15m per hour); beyond the normal 15 swings a 15m
+# reference must also be a 1h swing on both indices (Sep 30: NQ rewriting the Sep 28 12:15 /
+# 1h 12:00 high while ES held below 7786.25).
+SMT_REF_LOOKBACK_SWINGS = 15
+SMT_REF_LOOKBACK_SWINGS_15M = 60
 SMT_INVALIDATED = "INVALIDATED"  # Holding ("outsider") index breached its held swing high/low
 
 
@@ -963,8 +974,48 @@ def detect_smt_divergence(
     ltf_nq_low_ns = [_ts_to_ns(s['time']) for s in ltf_nq_lows]
     ltf_nq_low_prices = [float(s['price']) for s in ltf_nq_lows]
 
+    # IFVG-MSS legs start at the canonical 2-candle swing (same rule as the 1H/15m trend IFVG legs).
+    # For 4h SMTs the 1h leg must begin at the true swing, otherwise an older/higher FVG is demanded
+    # (Sep 29: leg from the 10:00 high 7747.00 -> its 12:00 SIBI, closed through by the 14:00 candle).
+    # MSS levels keep using the swings above.
+    if htf_min == 240 and df_es_ltf is not df_es and "open" in df_es_ltf.columns and "open" in df_nq_ltf.columns:
+        leg_es_sw = _two_candle_swings_at_extreme(df_es_ltf)
+        leg_nq_sw = _two_candle_swings_at_extreme(df_nq_ltf)
+        leg_es_high_ns = [_ts_to_ns(s['time']) for s in leg_es_sw if s['type'] == 'SwingHigh']
+        leg_es_high_prices = [float(s['price']) for s in leg_es_sw if s['type'] == 'SwingHigh']
+        leg_es_low_ns = [_ts_to_ns(s['time']) for s in leg_es_sw if s['type'] == 'SwingLow']
+        leg_es_low_prices = [float(s['price']) for s in leg_es_sw if s['type'] == 'SwingLow']
+        leg_nq_high_ns = [_ts_to_ns(s['time']) for s in leg_nq_sw if s['type'] == 'SwingHigh']
+        leg_nq_high_prices = [float(s['price']) for s in leg_nq_sw if s['type'] == 'SwingHigh']
+        leg_nq_low_ns = [_ts_to_ns(s['time']) for s in leg_nq_sw if s['type'] == 'SwingLow']
+        leg_nq_low_prices = [float(s['price']) for s in leg_nq_sw if s['type'] == 'SwingLow']
+    else:
+        leg_es_high_ns, leg_es_high_prices = ltf_es_high_ns, ltf_es_high_prices
+        leg_es_low_ns, leg_es_low_prices = ltf_es_low_ns, ltf_es_low_prices
+        leg_nq_high_ns, leg_nq_high_prices = ltf_nq_high_ns, ltf_nq_high_prices
+        leg_nq_low_ns, leg_nq_low_prices = ltf_nq_low_ns, ltf_nq_low_prices
+
     has_es_ohlc = not df_es.empty and all(c in df_es.columns for c in ('close', 'high', 'low')) and len(df_es) > 1
     has_nq_ohlc = not df_nq.empty and all(c in df_nq.columns for c in ('close', 'high', 'low')) and len(df_nq) > 1
+
+    # 15m references beyond the normal 15-swing lookback must be 1h liquidity on BOTH indices
+    # (a 15m swing that is also the 1h swing of its hour), e.g. Sep 28 12:15 = 1h 12:00 high
+    # NQ 30722.00 / ES 7786.25. Older minor 15m swings are no longer relevant references.
+    deep_ref_keys = None
+    if htf_min == 15 and has_es_ohlc and has_nq_ohlc:
+        def _h1_keys(df_tf: pd.DataFrame, kind: str) -> set:
+            sw_1h = detect_htf_swings(resample_tv_timeframe(df_tf, "1h"))
+            return {(_ts_to_ns(s_["time"]), round(float(s_["price"]), 2)) for s_ in sw_1h if s_["type"] == kind}
+        deep_ref_keys = {
+            ("ES", "SwingHigh"): _h1_keys(df_es, "SwingHigh"), ("ES", "SwingLow"): _h1_keys(df_es, "SwingLow"),
+            ("NQ", "SwingHigh"): _h1_keys(df_nq, "SwingHigh"), ("NQ", "SwingLow"): _h1_keys(df_nq, "SwingLow"),
+        }
+
+    def _is_deep_ref_ok(kind: str, es_t, es_px: float, nq_t, nq_px: float) -> bool:
+        return (
+            (_ts_to_ns(pd.Timestamp(es_t).floor("h")), round(float(es_px), 2)) in deep_ref_keys[("ES", kind)]
+            and (_ts_to_ns(pd.Timestamp(nq_t).floor("h")), round(float(nq_px), 2)) in deep_ref_keys[("NQ", kind)]
+        )
 
     es_times_ns = _index_to_ns(df_es.index).tolist() if not df_es.empty else []
     es_times_list = df_es.index.tolist() if not df_es.empty else []
@@ -1057,6 +1108,7 @@ def detect_smt_divergence(
                 t_bar = es_times_list[k]
                 bull_candidates.append((t_bar, t_ns, float(es_low_arr[k]), t_bar, t_ns, float(nq_low_arr[nq_k])))
 
+    ref_lookback = SMT_REF_LOOKBACK_SWINGS_15M if htf_min == 15 else SMT_REF_LOOKBACK_SWINGS
     start_step = 0 if htf_min == 240 else 1
     end_step = 5 if htf_min == 240 else 21
 
@@ -1072,10 +1124,10 @@ def detect_smt_divergence(
             sweep_start_ns = c_es_ns
 
         prior_idx = bisect_left(es_high_ns, sweep_start_ns)
-        lo_prior = prior_idx - 15 if prior_idx > 15 else 0
+        lo_prior = max(0, prior_idx - ref_lookback)
 
         p_seq = [(p, False) for p in range(prior_idx - 1, lo_prior - 1, -1)]
-        if htf_min == 240:
+        if htf_min >= SMT_RECREATION_MIN_TF:
             # Second pass: a recreated SMT is only used when no SMT on an untaken reference exists.
             p_seq += [(p, True) for p in range(prior_idx - 1, lo_prior - 1, -1)]
         for p_idx, allow_recreation in p_seq:
@@ -1098,6 +1150,10 @@ def detect_smt_divergence(
             if prev_nq_ns >= c_nq_ns:
                 continue
             prev_nq_price = float(prev_nq['price'])
+            is_deep_ref = p_idx < prior_idx - SMT_REF_LOOKBACK_SWINGS
+            if deep_ref_keys is not None and is_deep_ref and not _is_deep_ref_ok(
+                    "SwingHigh", prev_es['time'], prev_es_price, prev_nq['time'], prev_nq_price):
+                continue
 
             # Exact algebraic pre-filter: es_max_in_win >= c_es_price and nq_max_in_win >= c_nq_price always hold
             if not (
@@ -1118,7 +1174,7 @@ def detect_smt_divergence(
                 if es_win_end > n_es_bars:
                     es_win_end = n_es_bars
                 if es_win_start > es_p_idx + 2 and es_high_arr[es_p_idx + 2:es_win_start].max() > prev_es_price:
-                    if htf_min != 240:
+                    if htf_min < SMT_RECREATION_MIN_TF:
                         continue
                     es_retaken = float(es_high_arr[es_p_idx + 2:es_win_start].max())
                 if es_win_end > es_win_start:
@@ -1133,7 +1189,7 @@ def detect_smt_divergence(
                 if nq_win_end > n_nq_bars:
                     nq_win_end = n_nq_bars
                 if nq_win_start > nq_p_idx + 2 and nq_high_arr[nq_p_idx + 2:nq_win_start].max() > prev_nq_price:
-                    if htf_min != 240:
+                    if htf_min < SMT_RECREATION_MIN_TF:
                         continue
                     nq_retaken = float(nq_high_arr[nq_p_idx + 2:nq_win_start].max())
                 if nq_win_end > nq_win_start:
@@ -1143,7 +1199,7 @@ def detect_smt_divergence(
 
             es_swept_bsl = (c_es_price > prev_es_price) and (nq_max_in_win < prev_nq_price)
             nq_swept_bsl = (c_nq_price > prev_nq_price) and (es_max_in_win < prev_es_price)
-            # 4h SMT recreation: the leading index may already have traded above its reference
+            # SMT recreation (15m+): the leading index may already have traded above its reference
             # high earlier, as long as the lagging index NEVER took its own reference. Every new
             # extreme beyond everything printed since the reference recreates the SMT (Oct 12:
             # ES kept making higher highs above its Oct 8 high while NQ stayed below 31369.75).
@@ -1281,7 +1337,7 @@ def detect_smt_divergence(
 
                 es_ifvg_level = (
                     _check_ltf_ifvg_mss_level_fast(
-                        t_ns, es_idx, es_anchor_idx, prev_es_ns, ltf_es_low_prices, ltf_es_low_ns,
+                        t_ns, es_idx, es_anchor_idx, prev_es_ns, leg_es_low_prices, leg_es_low_ns,
                         es_bisi_cre_ns, es_bisi_bottoms, es_bisi_start_idx,
                         ltf_es_times_ns, ltf_es_close_arr, ltf_es_high_arr, ltf_es_low_arr,
                         is_bearish=True, htf_min=htf_min,
@@ -1291,7 +1347,7 @@ def detect_smt_divergence(
                 )
                 nq_ifvg_level = (
                     _check_ltf_ifvg_mss_level_fast(
-                        t_ns, nq_idx, nq_anchor_idx, prev_nq_ns, ltf_nq_low_prices, ltf_nq_low_ns,
+                        t_ns, nq_idx, nq_anchor_idx, prev_nq_ns, leg_nq_low_prices, leg_nq_low_ns,
                         nq_bisi_cre_ns, nq_bisi_bottoms, nq_bisi_start_idx,
                         ltf_nq_times_ns, ltf_nq_close_arr, ltf_nq_high_arr, ltf_nq_low_arr,
                         is_bearish=True, htf_min=htf_min,
@@ -1476,6 +1532,7 @@ def detect_smt_divergence(
                     'confirmation_asset': confirm_asset,
                     'is_intraday_post_open': is_intraday_post_open,
                     'is_recreation': is_recreation,
+                    'deep_ref': bool(is_deep_ref),
                     'recreated_at': recreated_at,
                     'description': desc
                 })
@@ -1493,10 +1550,10 @@ def detect_smt_divergence(
             sweep_start_ns = c_es_ns
 
         prior_idx = bisect_left(es_low_ns, sweep_start_ns)
-        lo_prior = prior_idx - 15 if prior_idx > 15 else 0
+        lo_prior = max(0, prior_idx - ref_lookback)
 
         p_seq = [(p, False) for p in range(prior_idx - 1, lo_prior - 1, -1)]
-        if htf_min == 240:
+        if htf_min >= SMT_RECREATION_MIN_TF:
             # Second pass: a recreated SMT is only used when no SMT on an untaken reference exists.
             p_seq += [(p, True) for p in range(prior_idx - 1, lo_prior - 1, -1)]
         for p_idx, allow_recreation in p_seq:
@@ -1519,6 +1576,10 @@ def detect_smt_divergence(
             if prev_nq_ns >= c_nq_ns:
                 continue
             prev_nq_price = float(prev_nq['price'])
+            is_deep_ref = p_idx < prior_idx - SMT_REF_LOOKBACK_SWINGS
+            if deep_ref_keys is not None and is_deep_ref and not _is_deep_ref_ok(
+                    "SwingLow", prev_es['time'], prev_es_price, prev_nq['time'], prev_nq_price):
+                continue
 
             # Exact algebraic pre-filter: es_min_in_win <= c_es_price and nq_min_in_win <= c_nq_price always hold
             if not (
@@ -1539,7 +1600,7 @@ def detect_smt_divergence(
                 if es_win_end > n_es_bars:
                     es_win_end = n_es_bars
                 if es_win_start > es_p_idx + 2 and es_low_arr[es_p_idx + 2:es_win_start].min() < prev_es_price:
-                    if htf_min != 240:
+                    if htf_min < SMT_RECREATION_MIN_TF:
                         continue
                     es_retaken = float(es_low_arr[es_p_idx + 2:es_win_start].min())
                 if es_win_end > es_win_start:
@@ -1554,7 +1615,7 @@ def detect_smt_divergence(
                 if nq_win_end > n_nq_bars:
                     nq_win_end = n_nq_bars
                 if nq_win_start > nq_p_idx + 2 and nq_low_arr[nq_p_idx + 2:nq_win_start].min() < prev_nq_price:
-                    if htf_min != 240:
+                    if htf_min < SMT_RECREATION_MIN_TF:
                         continue
                     nq_retaken = float(nq_low_arr[nq_p_idx + 2:nq_win_start].min())
                 if nq_win_end > nq_win_start:
@@ -1564,7 +1625,7 @@ def detect_smt_divergence(
 
             es_swept_ssl = (c_es_price < prev_es_price) and (nq_min_in_win > prev_nq_price)
             nq_swept_ssl = (c_nq_price < prev_nq_price) and (es_min_in_win > prev_es_price)
-            # 4h SMT recreation (mirror of the bearish rule).
+            # SMT recreation (mirror of the bearish rule).
             if es_swept_ssl and (
                     nq_retaken is not None
                     or (es_retaken is not None and c_es_price >= es_retaken)
@@ -1696,7 +1757,7 @@ def detect_smt_divergence(
 
                 es_ifvg_level = (
                     _check_ltf_ifvg_mss_level_fast(
-                        t_ns, es_idx, es_anchor_idx, prev_es_ns, ltf_es_high_prices, ltf_es_high_ns,
+                        t_ns, es_idx, es_anchor_idx, prev_es_ns, leg_es_high_prices, leg_es_high_ns,
                         es_sibi_cre_ns, es_sibi_tops, es_sibi_start_idx,
                         ltf_es_times_ns, ltf_es_close_arr, ltf_es_high_arr, ltf_es_low_arr,
                         is_bearish=False, htf_min=htf_min,
@@ -1706,7 +1767,7 @@ def detect_smt_divergence(
                 )
                 nq_ifvg_level = (
                     _check_ltf_ifvg_mss_level_fast(
-                        t_ns, nq_idx, nq_anchor_idx, prev_nq_ns, ltf_nq_high_prices, ltf_nq_high_ns,
+                        t_ns, nq_idx, nq_anchor_idx, prev_nq_ns, leg_nq_high_prices, leg_nq_high_ns,
                         nq_sibi_cre_ns, nq_sibi_tops, nq_sibi_start_idx,
                         ltf_nq_times_ns, ltf_nq_close_arr, ltf_nq_high_arr, ltf_nq_low_arr,
                         is_bearish=False, htf_min=htf_min,
@@ -1891,6 +1952,7 @@ def detect_smt_divergence(
                     'confirmation_asset': confirm_asset,
                     'is_intraday_post_open': is_intraday_post_open,
                     'is_recreation': is_recreation,
+                    'deep_ref': bool(is_deep_ref),
                     'recreated_at': recreated_at,
                     'description': desc
                 })
