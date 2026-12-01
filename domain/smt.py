@@ -1001,14 +1001,21 @@ def detect_smt_divergence(
     # 15m references beyond the normal 15-swing lookback must be 1h liquidity on BOTH indices
     # (a 15m swing that is also the 1h swing of its hour), e.g. Sep 28 12:15 = 1h 12:00 high
     # NQ 30722.00 / ES 7786.25. Older minor 15m swings are no longer relevant references.
+    # Same for 1h: a reference beyond 15 swings must be the 4h swing of its 4h candle on BOTH
+    # indices (Oct 30 1h bullish SMT: Oct 23 4h lows NQ 28987.00 / ES 7648.50).
     deep_ref_keys = None
-    if htf_min == 15 and has_es_ohlc and has_nq_ohlc:
-        def _h1_keys(df_tf: pd.DataFrame, kind: str) -> set:
-            sw_1h = detect_htf_swings(resample_tv_timeframe(df_tf, "1h"))
-            return {(_ts_to_ns(s_["time"]), round(float(s_["price"]), 2)) for s_ in sw_1h if s_["type"] == kind}
+    if htf_min in (15, 60) and has_es_ohlc and has_nq_ohlc:
+        parent_tf, parent_hours = ("1h", 1) if htf_min == 15 else ("4h", 4)
+
+        def _parent_keys(df_tf: pd.DataFrame, kind: str) -> set:
+            sw_p = detect_htf_swings(resample_tv_timeframe(df_tf, parent_tf))
+            return {
+                (_ts_to_ns(s_["time"] + pd.Timedelta(hours=h_)), round(float(s_["price"]), 2))
+                for s_ in sw_p if s_["type"] == kind for h_ in range(parent_hours)
+            }
         deep_ref_keys = {
-            ("ES", "SwingHigh"): _h1_keys(df_es, "SwingHigh"), ("ES", "SwingLow"): _h1_keys(df_es, "SwingLow"),
-            ("NQ", "SwingHigh"): _h1_keys(df_nq, "SwingHigh"), ("NQ", "SwingLow"): _h1_keys(df_nq, "SwingLow"),
+            ("ES", "SwingHigh"): _parent_keys(df_es, "SwingHigh"), ("ES", "SwingLow"): _parent_keys(df_es, "SwingLow"),
+            ("NQ", "SwingHigh"): _parent_keys(df_nq, "SwingHigh"), ("NQ", "SwingLow"): _parent_keys(df_nq, "SwingLow"),
         }
 
     def _is_deep_ref_ok(kind: str, es_t, es_px: float, nq_t, nq_px: float) -> bool:
@@ -1108,7 +1115,7 @@ def detect_smt_divergence(
                 t_bar = es_times_list[k]
                 bull_candidates.append((t_bar, t_ns, float(es_low_arr[k]), t_bar, t_ns, float(nq_low_arr[nq_k])))
 
-    ref_lookback = SMT_REF_LOOKBACK_SWINGS_15M if htf_min == 15 else SMT_REF_LOOKBACK_SWINGS
+    ref_lookback = SMT_REF_LOOKBACK_SWINGS_15M if htf_min in (15, 60) else SMT_REF_LOOKBACK_SWINGS
     start_step = 0 if htf_min == 240 else 1
     end_step = 5 if htf_min == 240 else 21
 
@@ -1130,7 +1137,14 @@ def detect_smt_divergence(
         if htf_min >= SMT_RECREATION_MIN_TF:
             # Second pass: a recreated SMT is only used when no SMT on an untaken reference exists.
             p_seq += [(p, True) for p in range(prior_idx - 1, lo_prior - 1, -1)]
+        reanchor_from = None
+        reanchor_max_idx = None
+        reanchor_cands: List[Dict[str, Any]] = []
         for p_idx, allow_recreation in p_seq:
+            # After a re-anchor only older, deep references (beyond the normal lookback) are scanned.
+            if reanchor_max_idx is not None and (
+                    p_idx >= reanchor_max_idx or p_idx >= prior_idx - SMT_REF_LOOKBACK_SWINGS):
+                continue
             prev_es_ns = es_high_ns[p_idx]
             if (sweep_start_ns - prev_es_ns) < min_sep_ns:
                 continue
@@ -1153,7 +1167,20 @@ def detect_smt_divergence(
             is_deep_ref = p_idx < prior_idx - SMT_REF_LOOKBACK_SWINGS
             if deep_ref_keys is not None and is_deep_ref and not _is_deep_ref_ok(
                     "SwingHigh", prev_es['time'], prev_es_price, prev_nq['time'], prev_nq_price):
-                continue
+                # A deep reference must be a genuine HTF swing on BOTH indices: retry with the
+                # companion's true swing within one bar instead of the same-time candle
+                # (Oct 23: ES 1h low 10:00 @ 7648.50, NQ 1h low 09:00 @ 28987.00).
+                alt = _get_htf_companion_swing_ns(
+                    prev_es['time'], prev_es_ns, nq_highs, nq_high_ns, nq_times_ns, nq_high_arr,
+                    max_diff_ns=sync_ns, htf_min=htf_min, is_high=True,
+                    primary_swing_times_ns_set=es_high_ns_set,
+                    allow_bar_fallback=False,
+                )
+                if alt is None or alt[0] >= c_nq_ns or not _is_deep_ref_ok(
+                        "SwingHigh", prev_es['time'], prev_es_price, alt[1]['time'], float(alt[1]['price'])):
+                    continue
+                prev_nq_ns, prev_nq = alt
+                prev_nq_price = float(prev_nq['price'])
 
             # Exact algebraic pre-filter: es_max_in_win >= c_es_price and nq_max_in_win >= c_nq_price always hold
             if not (
@@ -1511,7 +1538,7 @@ def detect_smt_divergence(
                     and creation_time.time() >= time(9, 30)
                 )
 
-                smt_events.append({
+                ev_new = {
                     'type': 'Bearish_SMT',
                     'time': creation_time,
                     'confirmation_time': confirm_time,
@@ -1534,9 +1561,31 @@ def detect_smt_divergence(
                     'is_recreation': is_recreation,
                     'deep_ref': bool(is_deep_ref),
                     'recreated_at': recreated_at,
-                    'description': desc
-                })
+                    'description': desc,
+                    'active_from': reanchor_from,
+                }
+                if reanchor_from is not None:
+                    # Only a FRESH reference can carry the divergence on: one neither index had taken
+                    # before this sweep. A reference the sweeping index already traded through (its
+                    # earlier SMT long resolved) is dead (Oct 26: 29215.00 retaken many times).
+                    if not is_recreation:
+                        reanchor_cands.append(ev_new)
+                    continue
+                smt_events.append(ev_new)
+                # Re-anchor: once the holding index takes this reference (INVALIDATED), the outermost
+                # older (deep) reference it still holds carries the divergence; that single SMT becomes
+                # visible from the invalidation moment (Oct 30 1h: Oct 26 refs taken at 09:31, the
+                # Oct 23 4h lows held). Only one successor, never a chain of copies.
+                if deep_ref_keys is not None and status == SMT_INVALIDATED and resolved_time is not None:
+                    reanchor_from = resolved_time
+                    reanchor_max_idx = p_idx
+                    continue
                 break
+        if reanchor_cands:
+            smt_events.append(max(
+                reanchor_cands,
+                key=lambda e_: e_['nq_invalidation_level'] if e_['sweep_asset'] == 'ES' else e_['es_invalidation_level'],
+            ))
 
     # BULLISH SMT
     for c_es_time, c_es_ns, c_es_price, c_nq_time, c_nq_ns, c_nq_price in bull_candidates:
@@ -1556,7 +1605,14 @@ def detect_smt_divergence(
         if htf_min >= SMT_RECREATION_MIN_TF:
             # Second pass: a recreated SMT is only used when no SMT on an untaken reference exists.
             p_seq += [(p, True) for p in range(prior_idx - 1, lo_prior - 1, -1)]
+        reanchor_from = None
+        reanchor_max_idx = None
+        reanchor_cands: List[Dict[str, Any]] = []
         for p_idx, allow_recreation in p_seq:
+            # After a re-anchor only older, deep references (beyond the normal lookback) are scanned.
+            if reanchor_max_idx is not None and (
+                    p_idx >= reanchor_max_idx or p_idx >= prior_idx - SMT_REF_LOOKBACK_SWINGS):
+                continue
             prev_es_ns = es_low_ns[p_idx]
             if (sweep_start_ns - prev_es_ns) < min_sep_ns:
                 continue
@@ -1579,7 +1635,20 @@ def detect_smt_divergence(
             is_deep_ref = p_idx < prior_idx - SMT_REF_LOOKBACK_SWINGS
             if deep_ref_keys is not None and is_deep_ref and not _is_deep_ref_ok(
                     "SwingLow", prev_es['time'], prev_es_price, prev_nq['time'], prev_nq_price):
-                continue
+                # A deep reference must be a genuine HTF swing on BOTH indices: retry with the
+                # companion's true swing within one bar instead of the same-time candle
+                # (Oct 23: ES 1h low 10:00 @ 7648.50, NQ 1h low 09:00 @ 28987.00).
+                alt = _get_htf_companion_swing_ns(
+                    prev_es['time'], prev_es_ns, nq_lows, nq_low_ns, nq_times_ns, nq_low_arr,
+                    max_diff_ns=sync_ns, htf_min=htf_min, is_high=False,
+                    primary_swing_times_ns_set=es_low_ns_set,
+                    allow_bar_fallback=False,
+                )
+                if alt is None or alt[0] >= c_nq_ns or not _is_deep_ref_ok(
+                        "SwingLow", prev_es['time'], prev_es_price, alt[1]['time'], float(alt[1]['price'])):
+                    continue
+                prev_nq_ns, prev_nq = alt
+                prev_nq_price = float(prev_nq['price'])
 
             # Exact algebraic pre-filter: es_min_in_win <= c_es_price and nq_min_in_win <= c_nq_price always hold
             if not (
@@ -1931,7 +2000,7 @@ def detect_smt_divergence(
                     and creation_time.time() >= time(9, 30)
                 )
 
-                smt_events.append({
+                ev_new = {
                     'type': 'Bullish_SMT',
                     'time': creation_time,
                     'confirmation_time': confirm_time,
@@ -1954,9 +2023,31 @@ def detect_smt_divergence(
                     'is_recreation': is_recreation,
                     'deep_ref': bool(is_deep_ref),
                     'recreated_at': recreated_at,
-                    'description': desc
-                })
+                    'description': desc,
+                    'active_from': reanchor_from,
+                }
+                if reanchor_from is not None:
+                    # Only a FRESH reference can carry the divergence on: one neither index had taken
+                    # before this sweep. A reference the sweeping index already traded through (its
+                    # earlier SMT long resolved) is dead (Oct 26: 29215.00 retaken many times).
+                    if not is_recreation:
+                        reanchor_cands.append(ev_new)
+                    continue
+                smt_events.append(ev_new)
+                # Re-anchor: once the holding index takes this reference (INVALIDATED), the outermost
+                # older (deep) reference it still holds carries the divergence; that single SMT becomes
+                # visible from the invalidation moment (Oct 30 1h: Oct 26 refs taken at 09:31, the
+                # Oct 23 4h lows held). Only one successor, never a chain of copies.
+                if deep_ref_keys is not None and status == SMT_INVALIDATED and resolved_time is not None:
+                    reanchor_from = resolved_time
+                    reanchor_max_idx = p_idx
+                    continue
                 break
+        if reanchor_cands:
+            smt_events.append(min(
+                reanchor_cands,
+                key=lambda e_: e_['nq_invalidation_level'] if e_['sweep_asset'] == 'ES' else e_['es_invalidation_level'],
+            ))
 
     smt_events.sort(key=lambda x: x['time'])
     return smt_events

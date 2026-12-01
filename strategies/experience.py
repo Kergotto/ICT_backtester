@@ -46,6 +46,8 @@ class ExperienceConfig:
     enable_two_sided_session_filter: bool = True
     # Reject plans whose first partial (TP1) is >= 2.00R away.
     enable_tp1_distance_filter: bool = True
+    # SMT reversals need an SMT on session / >= 5m liquidity or the NY session high/low.
+    enable_significant_smt_filter: bool = True
 
     @classmethod
     def full(cls) -> "ExperienceConfig":
@@ -67,6 +69,7 @@ class ExperienceConfig:
             enable_no_retrace_smt_quality=False,
             enable_two_sided_session_filter=False,
             enable_tp1_distance_filter=False,
+            enable_significant_smt_filter=False,
         )
 
 
@@ -632,6 +635,33 @@ class ICTExperienceLayer:
         return (
             f"Two-sided session: post-open SMT bias already flipped {flips} times ({path}); "
             f"both sides have been manipulated inside the NY range, so the session is choppy - stand aside."
+        )
+
+    SIGNIFICANT_SMT_TIERS = ("SESSION", "4h", "1h", "15min", "5min")
+
+    def check_significant_reversal_smt(
+            self,
+            retrace_type: str,
+            dir_intraday_smts: List[Dict[str, Any]],
+    ) -> Optional[str]:
+        """An SMT reversal needs a significant post-open SMT behind it: one that raided session or
+        >= 5m liquidity, or the NY session high/low so far. A 1m SMT on a random 1m high/low inside
+        the range is noise (Oct 30 ES 09:58: NQ swept a 09:52 1m low at 28755.50 while the session
+        low was 28668.25). Sep 29 (NY low 7739.00) and Oct 14 (5m 08:50 high 30639.00) qualify."""
+        if not self.config.enable_significant_smt_filter or retrace_type != "SMT_REVERSAL_MODEL":
+            return None
+        for ev in dir_intraday_smts:
+            tier = str(ev.get("swept_liq_tier") or ev.get("timeframe") or "")
+            if tier in self.SIGNIFICANT_SMT_TIERS or ev.get("swept_5m_swing") or ev.get("swept_ny_extreme"):
+                return None
+        desc = "; ".join(
+            f"{pd.Timestamp(ev['time']).strftime('%H:%M')} {ev.get('timeframe')} SMT swept "
+            f"{ev.get('sweep_asset')} @ {float(ev.get('swept_level', 0.0)):.2f}"
+            for ev in dir_intraday_smts
+        ) or "none"
+        return (
+            f"Insignificant SMT: the reversal rests only on 1m SMT(s) that swept a minor 1m swing ({desc}), "
+            f"not session / >= 5m liquidity or the NY session high/low."
         )
 
     # A first partial this far away means there is no nearby liquidity to pay the trade before

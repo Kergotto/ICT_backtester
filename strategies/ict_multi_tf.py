@@ -1057,6 +1057,21 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
                 )
                 continue
 
+            weak_smt_msg = self.experience.check_significant_reversal_smt(
+                retrace_type,
+                [
+                    ev for ev in (bull_smts if direction == "LONG" else bear_smts)
+                    if ev.get("is_intraday_post_open", False)
+                ],
+            )
+            if weak_smt_msg is not None:
+                self._log_diagnostic(
+                    date_str,
+                    f"[{t_hm}] {direction} @ {fill_price:.2f} ({trigger_desc}, {retrace_type}, SL={sl_price:.2f} "
+                    f"[{sl_anchor_str}], Grade {grade}) -> Rejected: {weak_smt_msg}",
+                )
+                continue
+
             tp1_far_msg = self.experience.check_tp1_too_far(target_info)
             if tp1_far_msg is not None:
                 self._log_diagnostic(

@@ -26,6 +26,7 @@ from domain.smt import (
     resample_tv_timeframe,
     detect_htf_swings,
     _augment_4h_leg_origin_swings,
+    _two_candle_swings_at_extreme,
     TIMEFRAME_HIERARCHY,
     SMT_CONFIRMED,
 )
@@ -115,6 +116,31 @@ def _annotate_smt_swept_liquidity(
                 ev["swept_liq_time"] = max(sw["time"] for sw in match)
                 break
 
+        # A 1m SMT whose swept 1m swing is also a 5m swing raided 5m liquidity (kept as a separate
+        # flag so swept_liq_tier wording stays as audited). The 5m swing must already be
+        # confirmed (its next 5m candle closed) when the SMT candle prints.
+        if ev["swept_liq_tier"] == "1min":
+            confirmed_by = pd.Timestamp(ev["time"])
+            ev["swept_5m_swing"] = any(
+                sw["type"] == sw_type and abs(float(sw["price"]) - lvl) < 1e-6
+                and sw["time"] <= swept_time and sw["time"] + pd.Timedelta(minutes=10) <= confirmed_by
+                for sw in tf_swings(asset, "5min")
+            )
+
+        # NY session high/low: the swept swing formed in the NY session (>= 09:30) and nothing in
+        # the session traded beyond it until the sweep. Uses only bars before the sweeping candle.
+        st = pd.Timestamp(swept_time)
+        df_a = df_by_asset.get(asset)
+        if df_a is not None and (st.hour, st.minute) >= (9, 30) and st.hour < 17:
+            ny_open = st.replace(hour=9, minute=30, second=0, microsecond=0)
+            seg = df_a[(df_a.index >= ny_open) & (df_a.index <= pd.Timestamp(ev["time"]))]
+            after = seg[seg.index > st]
+            brk = after[(after["high"] > lvl) if want_bsl else (after["low"] < lvl)]
+            pre = seg[seg.index < (brk.index[0] if len(brk) else pd.Timestamp(ev["time"]))]
+            if len(pre):
+                ext = float(pre["high"].max()) if want_bsl else float(pre["low"].min())
+                ev["swept_ny_extreme"] = abs(ext - lvl) < 1e-6
+
 
 def _drop_redundant_revived_pools(catalog: List[Dict[str, Any]], price_tol: float) -> List[Dict[str, Any]]:
     """
@@ -134,6 +160,7 @@ def _drop_redundant_revived_pools(catalog: List[Dict[str, Any]], price_tol: floa
             redundant = any(
                 o is not e
                 and not o.get("revived_after_taken", False)
+                and o.get("version_end") is None
                 and o["pool_type"] == e["pool_type"]
                 and abs(float(o["price"]) - float(e["price"])) <= price_tol
                 and abs((o["pool"].creation_time - e_cre).total_seconds()) < same_candle_s
@@ -1038,19 +1065,53 @@ class BacktestEngine:
                     res_type, res_ts = self._compute_1m_pool_resolution(
                         p.pool_type, p_price, res_start, times, highs, lows, closes, times_1m_ns=times_ns
                     )
-                    htf_target_catalog.append({
-                        "pool": p,
-                        "pool_type": p.pool_type,
-                        "price": p_price,
-                        "timeframe": "SESSION",
-                        "session_origin": s_orig,
-                        "target_type": f"SESSION_{s_orig.upper()}",
-                        "tier": 1,
-                        "is_major_exhaustion_pool": True,
-                        "confirm_time": p.creation_time,
-                        "first_touch_type": res_type,
-                        "first_touch_time": res_ts,
-                    })
+                    # Zero lookahead: a session pool's zone narrows as price later approaches it; each
+                    # state is only visible from its own 1m candle on (Oct 26 NY low 09:32 @ 7677.25 must
+                    # not show an Oct 28 narrowing to 7677.00 on Oct 27).
+                    sweep_ts = {ev_ts for _ev, ev_ts in getattr(p, "events", [])}
+                    states = []
+                    for h_t, h_touch, h_lb, h_ub in getattr(p, "touch_history", []) or []:
+                        if h_t in sweep_ts or h_t < p.creation_time:
+                            continue
+                        if states and (h_touch, h_lb, h_ub) == states[-1][1:]:
+                            continue
+                        states.append((h_t, h_touch, h_lb, h_ub))
+                    one_min = pd.Timedelta(minutes=1)
+                    sess_versions = []
+                    if len(states) >= 2:
+                        for vi, (h_t, h_touch, h_lb, h_ub) in enumerate(states):
+                            v_last = vi == len(states) - 1
+                            v_start = p.creation_time if vi == 0 else h_t + one_min
+                            v_end = None if v_last else states[vi + 1][0] + one_min
+                            if v_last:
+                                sess_versions.append((p, p_price, v_start, None, res_type, res_ts))
+                            else:
+                                v_pool = LiquidityPool(
+                                    pool_type=p.pool_type, lower_bound=h_lb, upper_bound=h_ub,
+                                    creation_time=p.creation_time, touches=h_touch, last_touch_time=h_t,
+                                    session_origin=p.session_origin, source=p.source,
+                                    initial_price=p.initial_price, touch_history=list(states[:vi + 1]),
+                                )
+                                sess_versions.append((v_pool, self._get_pool_price(v_pool), v_start, v_end, None, None))
+                    else:
+                        sess_versions.append((p, p_price, p.creation_time, None, res_type, res_ts))
+                    for v_pool, v_price, v_start, v_end, v_res_type, v_res_ts in sess_versions:
+                        if v_end is not None and v_end <= v_start:
+                            continue
+                        htf_target_catalog.append({
+                            "pool": v_pool,
+                            "pool_type": p.pool_type,
+                            "price": v_price,
+                            "timeframe": "SESSION",
+                            "session_origin": s_orig,
+                            "target_type": f"SESSION_{s_orig.upper()}",
+                            "tier": 1,
+                            "is_major_exhaustion_pool": True,
+                            "confirm_time": v_start,
+                            "version_end": v_end,
+                            "first_touch_type": v_res_type,
+                            "first_touch_time": v_res_ts,
+                        })
                     if s_orig.upper() in ("ASIA", "LONDON"):
                         major_session_catalog.append({
                             "symbol": symbol,
@@ -1117,6 +1178,16 @@ class BacktestEngine:
                             ]
                         else:
                             sw_for_liq = base_htf_sw
+                        # 1h fractal wicks that are not genuine 2-candle swings (e.g. a wick between two
+                        # same-colour candles, Oct 30 ES 07:00 @ 7677.75) stay liquidity for exhaustion
+                        # accounting but are never take-profit targets.
+                        non_swing_keys: set = set()
+                        if tf_rule == "1h":
+                            two_c = {(s_["type"], s_["time"]) for s_ in _two_candle_swings_at_extreme(df_htf)}
+                            non_swing_keys = {
+                                ("BSL" if s_["type"] == "SwingHigh" else "SSL", s_["time"])
+                                for s_ in base_htf_sw if (s_["type"], s_["time"]) not in two_c
+                            }
                         sw_htf = base_htf_sw if tf_rule == "4h" else detect_swings(df_htf)
                         if tf_rule == "1h":
                             sw_for_struct = self._filter_1h_structural_swings(df_htf, sw_htf)
@@ -1286,7 +1357,8 @@ class BacktestEngine:
                             for existing in htf_target_catalog:
                                 # Revived target-only pools never suppress later candidates; they exist
                                 # purely as extra TP targets and must not alter the original catalog.
-                                if existing.get("revived_after_taken", False):
+                                if existing.get("revived_after_taken", False) or existing.get("not_a_target", False) or existing.get("version_end") is not None:
+                                    # (a 1h wick that is not a 2-candle swing cannot hide a real 15m pool either)
                                     continue
                                 if existing["pool_type"] == p.pool_type:
                                     if (
@@ -1308,31 +1380,79 @@ class BacktestEngine:
                             if is_duplicate:
                                 continue
 
-                            is_eq_hl = is_valid_eq_hl
-                            effective_tier = 1 if (tier_num == 1 or is_eq_hl) else 2
-                            t_type = (
-                                f"EQUAL_HL_{tf_rule.upper()}"
-                                if is_eq_hl
-                                else f"{tf_rule.upper()}_POOL"
-                            )
-                            htf_target_catalog.append({
-                                "pool": p,
-                                "pool_type": p.pool_type,
-                                "price": p_price,
-                                "timeframe": tf_rule,
-                                "session_origin": "",
-                                "target_type": t_type,
-                                "tier": effective_tier,
-                                "is_major_exhaustion_pool": is_major and not revived_after_taken,
-                                # Re-formed liquidity at an already-taken price is kept as a TP target
-                                # only; it does not feed sweep/exhaustion accounting, whose history
-                                # already counted the original pool being taken.
-                                "is_target_only_pool": is_tp_only or revived_after_taken,
-                                "revived_after_taken": revived_after_taken,
-                                "confirm_time": conf_ts,
-                                "first_touch_type": res_type,
-                                "first_touch_time": res_ts,
-                            })
+                            # Zero lookahead: a pool's later touches (merged equal highs/lows that narrow
+                            # or widen its zone) must not be visible before they happen. Split the pool
+                            # into versions from its touch history; each version is live from the moment
+                            # its touch swing is confirmed until the next version replaces it (Oct 21 15m
+                            # EQH @ 7773.00 must not show its Oct 28 third touch on Oct 22). Bound changes
+                            # from the final sweep/break stay on the last version (the pool is taken then).
+                            sweep_ts = {ev_ts for _ev, ev_ts in getattr(p, "events", [])}
+                            states = []
+                            if not is_tp_only and cached_res is not None:
+                                for h_t, h_touch, h_lb, h_ub in getattr(p, "touch_history", []) or []:
+                                    if h_t in sweep_ts or h_t < orig_creation_ts:
+                                        continue
+                                    if states and (h_touch, h_lb, h_ub) == states[-1][1:]:
+                                        continue
+                                    states.append((h_t, h_touch, h_lb, h_ub))
+                            versions = []
+                            if len(states) >= 2:
+                                for vi, (h_t, h_touch, h_lb, h_ub) in enumerate(states):
+                                    v_last = vi == len(states) - 1
+                                    v_start = conf_ts if vi == 0 else max(conf_ts, h_t + confirm_lag)
+                                    v_end = None if v_last else max(conf_ts, states[vi + 1][0] + confirm_lag)
+                                    if v_last:
+                                        v_pool, v_price, v_eq, v_res = p, p_price, is_valid_eq_hl, (res_type, res_ts)
+                                    else:
+                                        v_pool = LiquidityPool(
+                                            pool_type=p.pool_type, lower_bound=h_lb, upper_bound=h_ub,
+                                            creation_time=p.creation_time, touches=h_touch, last_touch_time=h_t,
+                                            session_origin=p.session_origin, source=p.source,
+                                            initial_price=p.initial_price, touch_history=list(states[:vi + 1]),
+                                        )
+                                        v_price = self._get_pool_price(v_pool)
+                                        v_eq = False
+                                        if h_touch >= 2 and h_t > p.creation_time:
+                                            opp_ns = sw_liq_low_ns if p.pool_type == "BSL" else sw_liq_high_ns
+                                            v_eq = bisect.bisect_left(opp_ns, _ts_to_ns(h_t)) > bisect.bisect_right(
+                                                opp_ns, _ts_to_ns(p.creation_time))
+                                        # A touch that starts the next version is not a take (the liquidity
+                                        # engine stops merging once a pool is broken/swept), so only the
+                                        # final version carries the pool's real resolution.
+                                        v_res = (None, None)
+                                    if v_end is not None and v_end <= v_start:
+                                        continue
+                                    versions.append((v_pool, v_price, v_eq, v_start, v_end, v_res))
+                            else:
+                                versions.append((p, p_price, is_valid_eq_hl, conf_ts, None, (res_type, res_ts)))
+
+                            for v_pool, v_price, v_eq, v_start, v_end, (v_res_type, v_res_ts) in versions:
+                                effective_tier = 1 if (tier_num == 1 or v_eq) else 2
+                                t_type = (
+                                    f"EQUAL_HL_{tf_rule.upper()}"
+                                    if v_eq
+                                    else f"{tf_rule.upper()}_POOL"
+                                )
+                                htf_target_catalog.append({
+                                    "pool": v_pool,
+                                    "pool_type": p.pool_type,
+                                    "price": v_price,
+                                    "timeframe": tf_rule,
+                                    "session_origin": "",
+                                    "target_type": t_type,
+                                    "tier": effective_tier,
+                                    "is_major_exhaustion_pool": is_major and not revived_after_taken,
+                                    # Re-formed liquidity at an already-taken price is kept as a TP target
+                                    # only; it does not feed sweep/exhaustion accounting, whose history
+                                    # already counted the original pool being taken.
+                                    "is_target_only_pool": is_tp_only or revived_after_taken,
+                                    "revived_after_taken": revived_after_taken,
+                                    "not_a_target": (p.pool_type, orig_creation_ts) in non_swing_keys,
+                                    "confirm_time": v_start,
+                                    "version_end": v_end,
+                                    "first_touch_type": v_res_type,
+                                    "first_touch_time": v_res_ts,
+                                })
                         st["liquidity"] += pytime.perf_counter() - _t
 
         _t = pytime.perf_counter()
@@ -1594,7 +1714,7 @@ class BacktestEngine:
                 # newest reference replaces older ones (Oct 23 10:00 5m: 07:55 replaces 06:15).
                 # Session SMTs and long-lookback SMTs are separate events and are not touched here.
                 def _move_key(ev: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:
-                    if ev.get("session_label") or ev.get("deep_ref") or ev.get("swept_time") is None:
+                    if ev.get("session_label") or ev.get("deep_ref") or ev.get("active_from") is not None or ev.get("swept_time") is None:
                         return None
                     return (ev.get("type"), str(ev.get("timeframe", "")), ev.get("sweep_asset"), ev["time"],
                             round(float(ev.get("sweep_extreme", 0.0)), 2))
@@ -1825,6 +1945,9 @@ class BacktestEngine:
             if conf_time is None:
                 continue
             conf_ns = _ts_to_ns(conf_time)
+            if smt.get("active_from") is not None:
+                # Re-anchored SMT: visible only once the nearer-reference version was invalidated.
+                conf_ns = max(conf_ns, _ts_to_ns(smt["active_from"]))
             tf_key = str(smt.get("timeframe", "1min")).lower().strip()
             max_age_min = int(TIMEFRAME_HIERARCHY.get(tf_key, TIMEFRAME_HIERARCHY["1min"]).get("max_age_min", 180))
             end_excl_ns = conf_ns + max_age_min * 60_000_000_000 + 1
@@ -1868,6 +1991,7 @@ class BacktestEngine:
             res_ns = _ts_to_ns(res_ts) if res_ts is not None else -1
             res_hm = res_ts.strftime("%H:%M") if res_ts is not None else ""
             can_be_hist = (p_type == "BSL") and (tf in ("15min", "1h", "4h"))
+            not_a_target = bool(item.get("not_a_target", False))
 
             if res_ns != -1:
                 dead_after_ns = (res_ns + 36 * 3600 * 1_000_000_000) if is_major else res_ns
@@ -1878,10 +2002,12 @@ class BacktestEngine:
                     wo_ns + week_ns if cre_ns < wo_ns + weekly_open_range_ns else (cre_ns + max_pool_age_ns + 1)
                 )
 
+            if item.get("version_end") is not None:
+                dead_after_ns = min(dead_after_ns, _ts_to_ns(item["version_end"]))
             htf_schedule.append((
                 conf_ns, orig_idx, dead_after_ns, p_type, p_price, tf,
                 is_asia_or_london, sess_t_type, t_type, tier, touches,
-                cre_ts, cre_ns, is_major, res_ns, res_type, res_hm, can_be_hist,
+                cre_ts, cre_ns, is_major, res_ns, res_type, res_hm, can_be_hist, not_a_target,
             ))
         htf_schedule.sort(key=lambda x: (x[0], x[1]))
         htf_ptr = 0
@@ -2206,7 +2332,7 @@ class BacktestEngine:
                     (
                         _, _, _, p_type, p_price, tf,
                         is_asia_or_london, sess_t_type, t_type, tier, touches,
-                        cre_ts, cre_ns, is_major, res_ns, res_type, res_hm, can_be_hist,
+                        cre_ts, cre_ns, is_major, res_ns, res_type, res_hm, can_be_hist, not_a_target,
                     ) = rec
 
                     is_unbroken = (res_ns == -1) or (res_ns > t_ns)
@@ -2236,7 +2362,7 @@ class BacktestEngine:
                         eff_target_type = t_type
 
                     if is_unbroken:
-                        if tf == "SESSION" and cre_ns >= session_start_ns:
+                        if (tf == "SESSION" and cre_ns >= session_start_ns) or not_a_target:
                             continue
                         vis_targets.append({
                             "pool_type": p_type,

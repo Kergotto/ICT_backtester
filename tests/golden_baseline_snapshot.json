@@ -11,19 +11,19 @@
         "ICT_PureStrategy (Fixed SL)": {
           "strategy_name": "ICT_PureStrategy (Fixed SL)",
           "symbol": "ES",
-          "final_equity": 101600.0,
-          "net_profit": 1600.0,
-          "total_return_pct": 1.6,
+          "final_equity": 106335.70000000001,
+          "net_profit": 6335.700000000012,
+          "total_return_pct": 6.3357000000000125,
           "total_trades": 19,
-          "win_count": 6,
+          "win_count": 7,
           "be_count": 0,
-          "loss_count": 13,
-          "win_rate": 31.57894736842105,
-          "profit_factor": 1.1241224157325163,
-          "sharpe_ratio": 0.4598845055838096,
-          "max_drawdown_pct": 7.502568502816888,
-          "max_drawdown_cash": 7974.300000000003,
-          "avg_r_multiple": 0.07294942465457649,
+          "loss_count": 12,
+          "win_rate": 36.84210526315789,
+          "profit_factor": 1.5310506684548009,
+          "sharpe_ratio": 1.5424133636051696,
+          "max_drawdown_pct": 6.062701575724725,
+          "max_drawdown_cash": 6443.899999999994,
+          "avg_r_multiple": 0.3267660619438204,
           "trades": [
             {
               "symbol": "ES",
@@ -742,7 +742,8 @@
                   "15min SSL @ 7819.75 (formed 10-08 19:45, swept/taken 09:30)"
                 ],
                 "smt_detail": [
-                  "[10-13 02:00] Bullish SMT (4h): NQ swept SSL 30792.00 (from 10-08 10:00) to 30628.50, while ES held above 7783.00 (from 10-08 10:00) --> 1h MSS on NQ at [10-13 04:59] (> 30741.25) [Status: INVALIDATED at 10-14 11:38]"
+                  "[10-13 02:00] Bullish SMT (4h): NQ swept SSL 30792.00 (from 10-08 10:00) to 30628.50, while ES held above 7783.00 (from 10-08 10:00) --> 1h MSS on NQ at [10-13 04:59] (> 30741.25) [Status: INVALIDATED at 10-14 11:38]",
+                  "[10-14 08:00] Bullish SMT (1h): NQ swept SSL 30792.00 (from 10-08 13:00) to 30543.00, while ES held above 7783.00 (from 10-08 13:00) --> 15m MSS on ES at [10-14 08:29] (> 7870.75) [Status: INVALIDATED at 10-14 11:38]"
                 ],
                 "bisi_fvg_count": 0,
                 "sibi_fvg_count": 0,
@@ -1103,70 +1104,69 @@
             },
             {
               "symbol": "ES",
-              "direction": "LONG",
-              "entry_time": "2026-10-22T09:55:00-04:00",
-              "exit_time": "2026-10-22T10:15:00-04:00",
-              "entry_price": 7731.5,
-              "exit_price": 7718.0,
-              "quantity": 1.5,
-              "stop_loss": 7718.25,
-              "take_profit": 7773.0,
-              "exit_reason": "STOP_LOSS",
-              "points_pnl": -13.5,
-              "gross_pnl": -1012.5,
-              "commission": 6.0,
-              "net_pnl": -1018.5,
-              "r_multiple": -1.0188679245283019,
+              "direction": "SHORT",
+              "entry_time": "2026-10-22T10:14:00-04:00",
+              "exit_time": "2026-10-22T15:02:00-04:00",
+              "entry_price": 7721.75,
+              "exit_price": 7677.25,
+              "quantity": 1.7,
+              "stop_loss": 7733.5,
+              "take_profit": 7677.25,
+              "exit_reason": "TAKE_PROFIT",
+              "points_pnl": 44.5,
+              "gross_pnl": 3782.5,
+              "commission": 6.8,
+              "net_pnl": 3775.7,
+              "r_multiple": 3.7872340425531914,
               "metadata": {
                 "session": "New York",
                 "grade": "A/A+",
                 "score": 8,
-                "target_type": "EQUAL_HL_15MIN (BSL @ 7773.00, formed 10-21 20:00)",
+                "target_type": "1H_POOL (SSL @ 7677.25, formed 10-18 18:00)",
                 "target_tier": 1,
-                "planned_rr": 3.13,
+                "planned_rr": 3.79,
                 "partial_targets": [],
-                "retracement_type": "5M_EQ_RETRACE",
-                "retracement_detail": "5m Bullish Range Discount EQ <= 7731.38 (Range [7722.00-7740.75])",
-                "entry_trigger_detail": "1m Bullish BOS (> 7729.50) at 09:55",
+                "retracement_type": "1M_COUNTER_BOS_ONLY",
+                "retracement_detail": "1m Counter-BOS at 10:02 (No 5m FVG/EQ hit)",
+                "entry_trigger_detail": "1m Bearish BOS (< 7724.00) at 10:14",
                 "sl_mode": "tight_1m",
-                "sl_anchor_detail": "below 09:51 low @ 7718.75",
+                "sl_anchor_detail": "above 10:07 high @ 7733.00",
                 "liquidity_already_taken": "MEDIUM",
                 "session_taken_pools": [
                   "[ES] SESSION_LONDON (BSL @ 7736.38 BREAK at 09:33)",
                   "[NQ] SESSION_LONDON (BSL @ 29553.00 SWEEP at 09:34)"
                 ],
                 "htf_trends": {
-                  "1min": "BULLISH",
-                  "5min": "BULLISH",
+                  "1min": "BEARISH",
+                  "5min": "BEARISH",
                   "15min": "BULLISH",
                   "1h": "BEARISH",
                   "4h": "BEARISH",
                   "ath_regime": "NONE"
                 },
                 "ssl_swept": false,
-                "bsl_swept": true,
-                "bullish_smt": true,
+                "bsl_swept": false,
+                "bullish_smt": false,
                 "bearish_smt": true,
                 "swept_pools_detail": [],
                 "smt_detail": [
-                  "[10-21 14:00] Bearish SMT (4h): ES swept BSL 7809.50 (from 10-16 02:00) to 7812.25, while NQ held below 30225.00 (from 10-15 22:00) --> 1h MSS on NQ at [10-21 18:59] (< 29885.75) [Status: RESPECTED at 10-22 12:44]",
-                  "[10-22 09:50] Bullish SMT (5min): NQ swept SSL 29446.25 (from 10-22 07:20) to 29436.00, while ES held above 7711.25 (from 10-22 07:20) --> 1m MSS on ES at [10-22 09:55] (> 7729.50) [Status: RESPECTED at 10-22 09:57]"
+                  "[10-21 14:00] Bearish SMT (4h): ES swept BSL 7809.50 (from 10-16 02:00) to 7812.25, while NQ held below 30225.00 (from 10-15 22:00) --> 1h MSS on NQ at [10-21 18:59] (< 29885.75) [Status: RESPECTED at 10-22 12:44]"
                 ],
                 "bisi_fvg_count": 0,
                 "sibi_fvg_count": 0,
                 "pros": [
-                  "Intraday / 15m Equal H/L Target (EQUAL_HL_15MIN (BSL @ 7773.00, formed 10-21 20:00), RR=3.13)",
-                  "Strong Entry / Retracement Model (5M_EQ_RETRACE)",
+                  "Tier-1 Primary Target (1H_POOL (SSL @ 7677.25, formed 10-18 18:00), RR=3.79)",
                   "Confirmed SMT Divergence Catalyst",
+                  "HTF Structure Aligned (4H=BEARISH, 1H=BEARISH, 15m=BULLISH)",
                   "Medium Pre-Entry Liquidity Taken (Primary Targets Intact)"
                 ],
                 "cons": [
-                  "Mixed HTF Structure (4H=BEARISH, 1H=BEARISH, 15m=BULLISH)"
+                  "1m Counter-BOS Pullback Only (No 5m FVG/EQ Mitigated)"
                 ],
-                "display_qty": "15 MES",
-                "total_int_lots": 15,
+                "display_qty": "17 MES",
+                "total_int_lots": 17,
                 "unit_sym": "MES",
-                "outcome": "LOSS"
+                "outcome": "WIN"
               }
             },
             {
@@ -1239,67 +1239,65 @@
             {
               "symbol": "ES",
               "direction": "SHORT",
-              "entry_time": "2026-10-27T09:43:00-04:00",
-              "exit_time": "2026-10-27T10:55:00-04:00",
-              "entry_price": 7737.25,
-              "exit_price": 7745.75,
-              "quantity": 2,
-              "stop_loss": 7745.5,
-              "take_profit": 7707.25,
+              "entry_time": "2026-10-27T09:49:00-04:00",
+              "exit_time": "2026-10-27T10:53:00-04:00",
+              "entry_price": 7724.25,
+              "exit_price": 7742.5,
+              "quantity": 1,
+              "stop_loss": 7742.25,
+              "take_profit": 7677.25,
               "exit_reason": "STOP_LOSS",
-              "points_pnl": -8.5,
-              "gross_pnl": -850.0,
-              "commission": 8.0,
-              "net_pnl": -858.0,
-              "r_multiple": -1.0303030303030303,
+              "points_pnl": -18.25,
+              "gross_pnl": -912.5,
+              "commission": 4.0,
+              "net_pnl": -916.5,
+              "r_multiple": -1.0138888888888888,
               "metadata": {
                 "session": "New York",
-                "grade": "A+",
-                "score": 9,
-                "target_type": "1H_POOL (SSL @ 7707.25, formed 10-27 06:00)",
+                "grade": "A/A+",
+                "score": 7,
+                "target_type": "1H_POOL (SSL @ 7677.25, formed 10-26 09:32)",
                 "target_tier": 1,
-                "planned_rr": 3.64,
+                "planned_rr": 2.61,
                 "partial_targets": [],
-                "retracement_type": "SMT_REVERSAL_MODEL",
-                "retracement_detail": "Confirmed Intraday Bearish SMT Reversal + 1m Bearish CHoCH (< 7738.25) at 09:43",
-                "entry_trigger_detail": "1m Bearish CHoCH (< 7738.25) at 09:43",
+                "retracement_type": "1M_COUNTER_BOS_ONLY",
+                "retracement_detail": "1m Counter-BOS at 09:37 (No 5m FVG/EQ hit)",
+                "entry_trigger_detail": "1m Bearish BOS (< 7733.50) at 09:49",
                 "sl_mode": "tight_1m",
-                "sl_anchor_detail": "above 09:38 high @ 7745.00",
+                "sl_anchor_detail": "above 09:45 high @ 7741.75",
                 "liquidity_already_taken": "MEDIUM",
                 "session_taken_pools": [
                   "[NQ] SESSION_LONDON (BSL @ 29628.50 SWEEP at 09:34)"
                 ],
                 "htf_trends": {
                   "1min": "BEARISH",
-                  "5min": "BULLISH",
+                  "5min": "BEARISH",
                   "15min": "BEARISH",
                   "1h": "BULLISH",
                   "4h": "BULLISH",
                   "ath_regime": "NONE"
                 },
-                "ssl_swept": false,
+                "ssl_swept": true,
                 "bsl_swept": false,
                 "bullish_smt": false,
                 "bearish_smt": true,
                 "swept_pools_detail": [],
                 "smt_detail": [
-                  "[10-27 09:34] Bearish SMT (Session_LONDON): NQ swept LONDON BSL 29628.75 to 29630.50, while ES held below LONDON BSL 7749.25 --> 1m IFVG_MSS on NQ at [10-27 09:35] (< 29591.00) [Status: RESPECTED at 10-27 09:49]",
-                  "[10-27 09:35] Bearish SMT (1min): NQ swept BSL 29618.25 (from 10-27 08:55) to 29630.50, while ES held below 7745.75 (from 10-27 08:54) --> 1m MSS on ES at [10-27 09:43] (< 7738.25) [Status: RESPECTED at 10-27 09:49]",
-                  "[10-27 09:40] Bearish SMT (5min): NQ swept BSL 29618.25 (from 10-27 08:55) to 29687.75, while ES held below 7745.75 (from 10-27 08:50) --> 1m MSS on ES at [10-27 09:43] (< 7738.25) [Status: RESPECTED at 10-27 09:49]"
+                  "[10-27 09:30] Bearish SMT (15min): NQ swept BSL 29628.75 (from 10-27 08:15) to 29687.75, while ES held below 7749.25 (from 10-27 08:15) --> 5m MSS on ES at [10-27 09:49] (< 7731.50) [Status: RESPECTED at 10-27 09:50]"
                 ],
                 "bisi_fvg_count": 0,
                 "sibi_fvg_count": 0,
                 "pros": [
-                  "Tier-1 Primary Target (1H_POOL (SSL @ 7707.25, formed 10-27 06:00), RR=3.64)",
-                  "Strong Entry / Retracement Model (SMT_REVERSAL_MODEL)",
+                  "Tier-1 Primary Target (1H_POOL (SSL @ 7677.25, formed 10-26 09:32), RR=2.61)",
                   "Confirmed SMT Divergence Catalyst",
                   "Medium Pre-Entry Liquidity Taken (Primary Targets Intact)"
                 ],
                 "cons": [
+                  "1m Counter-BOS Pullback Only (No 5m FVG/EQ Mitigated)",
                   "Mixed HTF Structure (4H=BULLISH, 1H=BULLISH, 15m=BEARISH)"
                 ],
-                "display_qty": "2 ES",
-                "total_int_lots": 2,
+                "display_qty": "1 ES",
+                "total_int_lots": 1,
                 "unit_sym": "ES",
                 "outcome": "LOSS"
               }
@@ -2013,7 +2011,7 @@
               "exit_price": 7837.0,
               "quantity": 2,
               "stop_loss": 7829.75,
-              "take_profit": 7853.75,
+              "take_profit": 7853.5,
               "exit_reason": "BE_TRAILED_SL",
               "points_pnl": -1.25,
               "gross_pnl": -125.0,
@@ -2024,9 +2022,9 @@
                 "session": "New York",
                 "grade": "B",
                 "score": 7,
-                "target_type": "SESSION_LONDON (BSL @ 7853.75, formed 10-09 08:01)",
+                "target_type": "SESSION_LONDON (BSL @ 7853.50, formed 10-09 08:01)",
                 "target_tier": 1,
-                "planned_rr": 1.82,
+                "planned_rr": 1.79,
                 "partial_targets": [
                   {
                     "label": "TP1",
@@ -2071,7 +2069,7 @@
                 "bisi_fvg_count": 0,
                 "sibi_fvg_count": 0,
                 "pros": [
-                  "Tier-1 Primary Target (SESSION_LONDON (BSL @ 7853.75, formed 10-09 08:01), RR=1.82)",
+                  "Tier-1 Primary Target (SESSION_LONDON (BSL @ 7853.50, formed 10-09 08:01), RR=1.79)",
                   "Confirmed SMT Divergence Catalyst",
                   "Medium Pre-Entry Liquidity Taken (Primary Targets Intact)"
                 ],
@@ -2878,6 +2876,7 @@
           "session_taken_pools": [],
           "smt_descriptions": [
             "[10-13 02:00] Bullish SMT (4h): NQ swept SSL 30792.00 (from 10-08 10:00) to 30628.50, while ES held above 7783.00 (from 10-08 10:00) --> 1h MSS on NQ at [10-13 04:59] (> 30741.25) [Status: INVALIDATED at 10-14 11:38]",
+            "[10-14 08:00] Bullish SMT (1h): NQ swept SSL 30792.00 (from 10-08 13:00) to 30543.00, while ES held above 7783.00 (from 10-08 13:00) --> 15m MSS on ES at [10-14 08:29] (> 7870.75) [Status: INVALIDATED at 10-14 11:38]",
             "[10-14 09:41] Bearish SMT (1min): NQ swept BSL 30616.00 (from 10-14 08:55) to 30623.25, while ES held below 7834.50 (from 10-14 08:55) --> 1m MSS on ES at [10-14 09:43] (< 7830.50) [Status: INVALIDATED at 10-14 09:47]",
             "[10-14 09:48] Bearish SMT (1min): NQ swept BSL 30639.00 (from 10-14 08:52) to 30660.75, while ES held below 7838.25 (from 10-14 08:52) --> 1m MSS on NQ at [10-14 09:51] (< 30617.00) [Status: RESPECTED at 10-14 09:55]"
           ]
@@ -3100,19 +3099,19 @@
         "ICT_PureStrategy (Fixed SL)": {
           "strategy_name": "ICT_PureStrategy (Fixed SL)",
           "symbol": "NQ",
-          "final_equity": 86851.69999999998,
-          "net_profit": -13148.300000000017,
-          "total_return_pct": -13.148300000000019,
+          "final_equity": 86828.89999999997,
+          "net_profit": -13171.100000000035,
+          "total_return_pct": -13.171100000000035,
           "total_trades": 17,
           "win_count": 1,
           "be_count": 0,
           "loss_count": 16,
           "win_rate": 5.88235294117647,
-          "profit_factor": 0.1616903527731553,
-          "sharpe_ratio": -3.9729153977977427,
-          "max_drawdown_pct": 16.62087384605934,
-          "max_drawdown_cash": 17313.10000000002,
-          "avg_r_multiple": -0.8053826343285825,
+          "profit_factor": 0.1614556474460594,
+          "sharpe_ratio": -4.157343835917942,
+          "max_drawdown_pct": 16.642762238299348,
+          "max_drawdown_cash": 17335.900000000038,
+          "avg_r_multiple": -0.8052968278928854,
           "trades": [
             {
               "symbol": "NQ",
@@ -3162,7 +3161,8 @@
                 "bearish_smt": false,
                 "swept_pools_detail": [
                   "London Session BSL @ 30717.50 (formed 09-29 08:16, swept/taken 09:30)",
-                  "1h BSL @ 30721.75 (formed 09-28 12:00, swept/taken 09:30)"
+                  "1h BSL @ 30721.75 (formed 09-28 12:00, swept/taken 09:30)",
+                  "15min BSL @ 30721.75 (formed 09-28 12:15, swept/taken 09:30)"
                 ],
                 "smt_detail": [
                   "[09-28 10:00] Bullish SMT (4h): NQ swept SSL 30370.00 (from 09-24 02:00) to 30356.75, while ES held above 7707.25 (from 09-24 02:00) --> 1h IFVG_MSS on ES at [09-28 12:59] (> 7758.75) [Status: INVALIDATED at 09-30 16:04]"
@@ -3782,7 +3782,8 @@
                   "New York Session SSL @ 30504.75 (formed 09-29 12:45, swept/taken 09:38)"
                 ],
                 "smt_detail": [
-                  "[10-13 02:00] Bullish SMT (4h): NQ swept SSL 30792.00 (from 10-08 10:00) to 30628.50, while ES held above 7783.00 (from 10-08 10:00) --> 1h MSS on NQ at [10-13 04:59] (> 30741.25) [Status: INVALIDATED at 10-14 11:38]"
+                  "[10-13 02:00] Bullish SMT (4h): NQ swept SSL 30792.00 (from 10-08 10:00) to 30628.50, while ES held above 7783.00 (from 10-08 10:00) --> 1h MSS on NQ at [10-13 04:59] (> 30741.25) [Status: INVALIDATED at 10-14 11:38]",
+                  "[10-14 08:00] Bullish SMT (1h): NQ swept SSL 30792.00 (from 10-08 13:00) to 30543.00, while ES held above 7783.00 (from 10-08 13:00) --> 15m MSS on ES at [10-14 08:29] (> 7870.75) [Status: INVALIDATED at 10-14 11:38]"
                 ],
                 "bisi_fvg_count": 0,
                 "sibi_fvg_count": 0,
@@ -4212,39 +4213,39 @@
             {
               "symbol": "NQ",
               "direction": "SHORT",
-              "entry_time": "2026-10-27T09:46:00-04:00",
+              "entry_time": "2026-10-27T09:49:00-04:00",
               "exit_time": "2026-10-27T10:54:00-04:00",
-              "entry_price": 29612.5,
+              "entry_price": 29552.5,
               "exit_price": 29688.5,
-              "quantity": 0.7,
+              "quantity": 0.4,
               "stop_loss": 29688.25,
-              "take_profit": 29393.5,
+              "take_profit": 29288.25,
               "exit_reason": "STOP_LOSS",
-              "points_pnl": -76.0,
-              "gross_pnl": -1064.0,
-              "commission": 2.8,
-              "net_pnl": -1066.8,
-              "r_multiple": -1.0033003300330032,
+              "points_pnl": -136.0,
+              "gross_pnl": -1088.0,
+              "commission": 1.6,
+              "net_pnl": -1089.6,
+              "r_multiple": -1.0018416206261511,
               "metadata": {
                 "session": "New York",
-                "grade": "A+",
-                "score": 9,
-                "target_type": "1H_POOL (SSL @ 29393.50, formed 10-27 06:00)",
+                "grade": "A/A+",
+                "score": 7,
+                "target_type": "SESSION_LONDON (SSL @ 29288.25, formed 10-27 03:08)",
                 "target_tier": 1,
-                "planned_rr": 2.89,
+                "planned_rr": 1.95,
                 "partial_targets": [],
-                "retracement_type": "SMT_REVERSAL_MODEL",
-                "retracement_detail": "Confirmed Intraday Bearish SMT Reversal + 1m Bearish BOS (< 29626.50) at 09:46",
-                "entry_trigger_detail": "1m Bearish BOS (< 29626.50) at 09:46",
+                "retracement_type": "1M_COUNTER_BOS_ONLY",
+                "retracement_detail": "1m Counter-BOS at 09:37 (No 5m FVG/EQ hit)",
+                "entry_trigger_detail": "1m Bearish BOS (< 29590.50) at 09:49",
                 "sl_mode": "tight_1m",
-                "sl_anchor_detail": "above 09:41 high @ 29687.75",
+                "sl_anchor_detail": "above 09:42 high @ 29687.75",
                 "liquidity_already_taken": "MEDIUM",
                 "session_taken_pools": [
                   "[NQ] SESSION_LONDON (BSL @ 29628.50 SWEEP at 09:34)"
                 ],
                 "htf_trends": {
                   "1min": "BEARISH",
-                  "5min": "BULLISH",
+                  "5min": "BEARISH",
                   "15min": "BULLISH",
                   "1h": "BULLISH",
                   "4h": "BULLISH",
@@ -4258,23 +4259,21 @@
                   "London Session BSL @ 29628.50 (formed 10-27 08:25, swept/taken 09:34)"
                 ],
                 "smt_detail": [
-                  "[10-27 09:34] Bearish SMT (Session_LONDON): NQ swept LONDON BSL 29628.75 to 29630.50, while ES held below LONDON BSL 7749.25 --> 1m IFVG_MSS on NQ at [10-27 09:35] (< 29591.00) [Status: RESPECTED at 10-27 09:49]",
-                  "[10-27 09:35] Bearish SMT (1min): NQ swept BSL 29618.25 (from 10-27 08:55) to 29630.50, while ES held below 7745.75 (from 10-27 08:54) --> 1m MSS on ES at [10-27 09:43] (< 7738.25) [Status: RESPECTED at 10-27 09:49]",
-                  "[10-27 09:40] Bearish SMT (5min): NQ swept BSL 29618.25 (from 10-27 08:55) to 29687.75, while ES held below 7745.75 (from 10-27 08:50) --> 1m MSS on ES at [10-27 09:43] (< 7738.25) [Status: RESPECTED at 10-27 09:49]"
+                  "[10-27 09:30] Bearish SMT (15min): NQ swept BSL 29628.75 (from 10-27 08:15) to 29687.75, while ES held below 7749.25 (from 10-27 08:15) --> 5m MSS on ES at [10-27 09:49] (< 7731.50) [Status: RESPECTED at 10-27 09:50]"
                 ],
                 "bisi_fvg_count": 0,
                 "sibi_fvg_count": 0,
                 "pros": [
-                  "Tier-1 Primary Target (1H_POOL (SSL @ 29393.50, formed 10-27 06:00), RR=2.89)",
-                  "Strong Entry / Retracement Model (SMT_REVERSAL_MODEL)",
+                  "Tier-1 Primary Target (SESSION_LONDON (SSL @ 29288.25, formed 10-27 03:08), RR=1.95)",
                   "Confirmed SMT Divergence Catalyst",
                   "Medium Pre-Entry Liquidity Taken (Primary Targets Intact)"
                 ],
                 "cons": [
+                  "1m Counter-BOS Pullback Only (No 5m FVG/EQ Mitigated)",
                   "Counter-HTF on Primary Index (4H=BULLISH, 1H=BULLISH, 15m=BULLISH \u2014 Overridden by Confirmed Cross-Index SMT)"
                 ],
-                "display_qty": "7 MNQ",
-                "total_int_lots": 7,
+                "display_qty": "4 MNQ",
+                "total_int_lots": 4,
                 "unit_sym": "MNQ",
                 "outcome": "LOSS"
               }
@@ -4731,6 +4730,7 @@
                 "swept_pools_detail": [],
                 "smt_detail": [
                   "[10-13 02:00] Bullish SMT (4h): NQ swept SSL 30792.00 (from 10-08 10:00) to 30628.50, while ES held above 7783.00 (from 10-08 10:00) --> 1h MSS on NQ at [10-13 04:59] (> 30741.25) [Status: INVALIDATED at 10-14 11:38]",
+                  "[10-14 08:00] Bullish SMT (1h): NQ swept SSL 30792.00 (from 10-08 13:00) to 30543.00, while ES held above 7783.00 (from 10-08 13:00) --> 15m MSS on ES at [10-14 08:29] (> 7870.75) [Status: INVALIDATED at 10-14 11:38]",
                   "[10-14 09:48] Bearish SMT (1min): NQ swept BSL 30639.00 (from 10-14 08:52) to 30660.75, while ES held below 7838.25 (from 10-14 08:52) --> 1m MSS on NQ at [10-14 09:51] (< 30617.00) [Status: RESPECTED at 10-14 09:55]"
                 ],
                 "bisi_fvg_count": 0,
@@ -5534,6 +5534,7 @@
                 "swept_pools_detail": [],
                 "smt_detail": [
                   "[10-13 02:00] Bullish SMT (4h): NQ swept SSL 30792.00 (from 10-08 10:00) to 30628.50, while ES held above 7783.00 (from 10-08 10:00) --> 1h MSS on NQ at [10-13 04:59] (> 30741.25) [Status: INVALIDATED at 10-14 11:38]",
+                  "[10-14 08:00] Bullish SMT (1h): NQ swept SSL 30792.00 (from 10-08 13:00) to 30543.00, while ES held above 7783.00 (from 10-08 13:00) --> 15m MSS on ES at [10-14 08:29] (> 7870.75) [Status: INVALIDATED at 10-14 11:38]",
                   "[10-14 09:48] Bearish SMT (1min): NQ swept BSL 30639.00 (from 10-14 08:52) to 30660.75, while ES held below 7838.25 (from 10-14 08:52) --> 1m MSS on NQ at [10-14 09:51] (< 30617.00) [Status: RESPECTED at 10-14 09:55]"
                 ],
                 "bisi_fvg_count": 0,
@@ -6353,6 +6354,7 @@
                 "swept_pools_detail": [],
                 "smt_detail": [
                   "[10-13 02:00] Bullish SMT (4h): NQ swept SSL 30792.00 (from 10-08 10:00) to 30628.50, while ES held above 7783.00 (from 10-08 10:00) --> 1h MSS on NQ at [10-13 04:59] (> 30741.25) [Status: INVALIDATED at 10-14 11:38]",
+                  "[10-14 08:00] Bullish SMT (1h): NQ swept SSL 30792.00 (from 10-08 13:00) to 30543.00, while ES held above 7783.00 (from 10-08 13:00) --> 15m MSS on ES at [10-14 08:29] (> 7870.75) [Status: INVALIDATED at 10-14 11:38]",
                   "[10-14 09:48] Bearish SMT (1min): NQ swept BSL 30639.00 (from 10-14 08:52) to 30660.75, while ES held below 7838.25 (from 10-14 08:52) --> 1m MSS on NQ at [10-14 09:51] (< 30617.00) [Status: RESPECTED at 10-14 09:55]"
                 ],
                 "bisi_fvg_count": 0,
@@ -6622,6 +6624,7 @@
           "session_taken_pools": [],
           "smt_descriptions": [
             "[10-13 02:00] Bullish SMT (4h): NQ swept SSL 30792.00 (from 10-08 10:00) to 30628.50, while ES held above 7783.00 (from 10-08 10:00) --> 1h MSS on NQ at [10-13 04:59] (> 30741.25) [Status: INVALIDATED at 10-14 11:38]",
+            "[10-14 08:00] Bullish SMT (1h): NQ swept SSL 30792.00 (from 10-08 13:00) to 30543.00, while ES held above 7783.00 (from 10-08 13:00) --> 15m MSS on ES at [10-14 08:29] (> 7870.75) [Status: INVALIDATED at 10-14 11:38]",
             "[10-14 09:41] Bearish SMT (1min): NQ swept BSL 30616.00 (from 10-14 08:55) to 30623.25, while ES held below 7834.50 (from 10-14 08:55) --> 1m MSS on ES at [10-14 09:43] (< 7830.50) [Status: INVALIDATED at 10-14 09:47]",
             "[10-14 09:48] Bearish SMT (1min): NQ swept BSL 30639.00 (from 10-14 08:52) to 30660.75, while ES held below 7838.25 (from 10-14 08:52) --> 1m MSS on NQ at [10-14 09:51] (< 30617.00) [Status: RESPECTED at 10-14 09:55]"
           ]
