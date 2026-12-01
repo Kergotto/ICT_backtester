@@ -132,3 +132,27 @@ def test_revived_pool_dropped_only_when_same_candle_liquidity_exists():
     out = _drop_redundant_revived_pools([same_candle, revived_dup, revived_unique, other_candle], 6.0)
     assert revived_dup not in out
     assert revived_unique in out and same_candle in out and other_candle in out
+
+
+def _plan(full_rr, partial_rrs):
+    return {
+        "rr": full_rr, "target_type": "SESSION_LONDON (SSL @ 7719.75)",
+        "partial_targets": [
+            {"label": f"TP{i + 1}", "rr": rr, "target_type": "15MIN_POOL (SSL @ 7730.00)"}
+            for i, rr in enumerate(partial_rrs)
+        ],
+    }
+
+
+def test_tp1_too_far_rejects_distant_first_partial():
+    # Sep 30 ES 09:45 short: the nearest TP1 was a 15m pool at 2.37R.
+    layer = ICTExperienceLayer(ExperienceConfig.full())
+    msg = layer.check_tp1_too_far(_plan(3.24, [2.37]))
+    assert msg is not None and "TP1 too far" in msg and "2.37R" in msg
+
+
+def test_tp1_too_far_passes_near_partials_and_single_target_plans():
+    layer = ICTExperienceLayer(ExperienceConfig.full())
+    assert layer.check_tp1_too_far(_plan(3.23, [1.23, 1.97])) is None  # Oct 06 ES
+    assert layer.check_tp1_too_far(_plan(2.32, [])) is None            # Oct 13 ES single TP
+    assert ICTExperienceLayer(ExperienceConfig.pure_strategy()).check_tp1_too_far(_plan(3.24, [2.37])) is None

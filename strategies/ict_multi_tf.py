@@ -1058,6 +1058,15 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
                 )
                 continue
 
+            tp1_far_msg = self.experience.check_tp1_too_far(target_info)
+            if tp1_far_msg is not None:
+                self._log_diagnostic(
+                    date_str,
+                    f"[{t_hm}] {direction} @ {fill_price:.2f} ({trigger_desc}, {retrace_type}, SL={sl_price:.2f} "
+                    f"[{sl_anchor_str}], Grade {grade}) -> Rejected: {tp1_far_msg}",
+                )
+                continue
+
             tp_price = target_info["price"]
             partial_targets_list = target_info.get("partial_targets", [])
             contracts, display_qty_str, total_int_lots, unit_sym = self._calculate_contracts(

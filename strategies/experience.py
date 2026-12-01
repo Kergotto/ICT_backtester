@@ -44,6 +44,8 @@ class ExperienceConfig:
     # Stand aside once the session's post-open SMT bias has flipped twice or more
     # (two-sided manipulation / consolidation instead of one manipulation then the move).
     enable_two_sided_session_filter: bool = True
+    # Reject plans whose first partial (TP1) is >= 2.00R away.
+    enable_tp1_distance_filter: bool = True
 
     @classmethod
     def full(cls) -> "ExperienceConfig":
@@ -64,6 +66,7 @@ class ExperienceConfig:
             enable_fvg_continuation_invalidation=False,
             enable_no_retrace_smt_quality=False,
             enable_two_sided_session_filter=False,
+            enable_tp1_distance_filter=False,
         )
 
 
@@ -727,6 +730,27 @@ class ICTExperienceLayer:
         return (
             f"Two-sided session: post-open SMT bias already flipped {flips} times ({path}); "
             f"both sides have been manipulated inside the NY range, so the session is choppy - stand aside."
+        )
+
+    # A first partial this far away means there is no nearby liquidity to pay the trade before
+    # the full move; same 2.00R "nearby partial" bound as the counter-trend reversal filter.
+    MAX_TP1_RR = 2.00
+
+    def check_tp1_too_far(self, target_info: Dict[str, Any]) -> Optional[str]:
+        """Reject a plan whose first partial (TP1) sits >= MAX_TP1_RR away (Sep 30 ES 09:45 short:
+        the nearest TP1 was a 15m pool at 2.37R). Single-target plans are not partials and pass."""
+        if not self.config.enable_tp1_distance_filter:
+            return None
+        partials = target_info.get("partial_targets") or []
+        if not partials:
+            return None
+        tp1 = min(partials, key=lambda p: float(p["rr"]))
+        if float(tp1["rr"]) < self.MAX_TP1_RR:
+            return None
+        return (
+            f"TP1 too far: first partial {tp1['target_type']} sits at {float(tp1['rr']):.2f}R "
+            f"(>= {self.MAX_TP1_RR:.2f}R); no nearby liquidity pays the trade before FullTP at "
+            f"{float(target_info['rr']):.2f}R."
         )
 
     NO_RETRACE_TYPES = ("1M_COUNTER_BOS_ONLY",)

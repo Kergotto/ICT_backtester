@@ -1754,6 +1754,15 @@ class BacktestEngine:
         recent_15m_ns = 15 * 60_000_000_000
         recent_window_ns = 25 * 60_000_000_000
         max_pool_age_ns = 48 * 3600 * 1_000_000_000
+        week_ns = 7 * 24 * 3600 * 1_000_000_000
+        # Weekly opening range: the Sunday evening session (18:00 -> midnight NY). Its unbroken
+        # highs/lows stay a draw on liquidity for the whole week, past the 48h pool age.
+        weekly_open_range_ns = 6 * 3600 * 1_000_000_000
+
+        def _week_open(ts: pd.Timestamp) -> pd.Timestamp:
+            # CME weekly open: the most recent Sunday 18:00 NY at/before ts.
+            wo = (ts - pd.Timedelta(days=(ts.weekday() + 1) % 7)).replace(hour=18, minute=0, second=0, microsecond=0)
+            return wo - pd.Timedelta(days=7) if wo > ts else wo
 
         # Pre-extract nanosecond index lists & monotonic active-set schedules
         swings_1m_ns = [_ts_to_ns(ts) for ts in swings_1m_times]
@@ -1863,7 +1872,11 @@ class BacktestEngine:
             if res_ns != -1:
                 dead_after_ns = (res_ns + 36 * 3600 * 1_000_000_000) if is_major else res_ns
             else:
-                dead_after_ns = _FAR_FUTURE_NS if can_be_hist else (cre_ns + max_pool_age_ns + 1)
+                # Weekly-opening-range pools stay alive until their trading week closes.
+                wo_ns = _ts_to_ns(_week_open(cre_ts))
+                dead_after_ns = _FAR_FUTURE_NS if can_be_hist else (
+                    wo_ns + week_ns if cre_ns < wo_ns + weekly_open_range_ns else (cre_ns + max_pool_age_ns + 1)
+                )
 
             htf_schedule.append((
                 conf_ns, orig_idx, dead_after_ns, p_type, p_price, tf,
@@ -1928,6 +1941,7 @@ class BacktestEngine:
         cached_day_half_key: Optional[Tuple[Any, bool]] = None
         cached_session_start_ns: int = 0
         cached_cycle_start_ns: int = 0
+        cached_week_open_ns: int = 0
 
         bisect_right = bisect.bisect_right
         bisect_left = bisect.bisect_left
@@ -2159,6 +2173,7 @@ class BacktestEngine:
                     )
                     cached_session_start_ns = _ts_to_ns(session_start)
                     cached_cycle_start_ns = _ts_to_ns(cycle_start)
+                    cached_week_open_ns = _ts_to_ns(_week_open(t))
                     cached_day_half_key = day_half_key
                 session_start_ns = cached_session_start_ns
                 cycle_start_ns = cached_cycle_start_ns
@@ -2200,7 +2215,14 @@ class BacktestEngine:
                     )
 
                     if cre_ns < min_creation_cutoff_ns and not is_unmitigated_historical:
-                        continue
+                        # Weekly opening range: an unbroken pool formed in this week's Sunday evening
+                        # session (18:00 -> midnight) stays a valid target beyond 48h. Target-only:
+                        # it never feeds the taken/exhaustion accounting below.
+                        if not (
+                            is_unbroken
+                            and cached_week_open_ns <= cre_ns < cached_week_open_ns + weekly_open_range_ns
+                        ):
+                            continue
 
                     if tf == "SESSION":
                         if cre_ns >= cycle_start_ns and is_asia_or_london:
