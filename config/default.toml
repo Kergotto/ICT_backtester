@@ -1,0 +1,134 @@
+# Copyright (C) 2026 Kyrylo Homberh
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Backtest configuration: the golden baseline.
+#
+# main.py and tests/verify_baseline.py both build their engines and strategy variants from
+# this file (run_config.py), so the regression gate tests exactly what main.py runs.
+# Editing a value here is a behaviour change: the golden gates will report it.
+#
+# For an experiment, copy this file (e.g. config/my_run.toml), edit the copy and run
+#     .venv/Scripts/python.exe main.py --config config/my_run.toml
+#
+# Only settings live here. Market-structure logic and the load-bearing constants listed in
+# CLAUDE.md (confirmation lags, SMT look-backs, pool rules) stay in code on purpose: after the
+# rules freeze, walk-forward may retune numbers, never logic.
+# Unknown keys are rejected, so a typo fails loudly instead of being ignored.
+
+[run]
+use_databento_5y = true                 # false = seeded synthetic data (plumbing smoke test only)
+start_date = "2026-09-29"
+end_date = "2026-10-27 17:00:00"
+run_ablation_comparison = true          # include the "Strategy+Exp (Fixed SL)" variant
+print_news_tracking = true              # tracking-only news effect table after the summary
+
+[audit]
+mode = "NON_FOCUS"                      # "FOCUS", "NON_FOCUS" or "ALL"
+# Verified 1-to-1 against the TradingView Replay journal; must never change.
+focus_dates = [
+    "2026-10-01", "2026-10-02", "2026-10-06", "2026-10-08", "2026-10-13",
+    "2026-10-14", "2026-10-16", "2026-10-21", "2026-10-26",
+]
+non_focus_dates = [
+    "2026-09-29", "2026-09-30", "2026-10-05", "2026-10-07", "2026-10-09",
+    "2026-10-12", "2026-10-19", "2026-10-23", "2026-10-27",
+]
+
+[engine]
+initial_capital = 100000.0
+commission_per_contract = 2.00          # USD per contract per side
+slippage_ticks = 1
+swing_confirmation_bars = 2
+
+[symbols.ES]
+default_sl_points = 5.5                 # fallback SL; also the random-entry baseline's SL
+bad_tick_range = 40.0                   # drop 1m bars whose high-low range is >= this
+
+[symbols.NQ]
+default_sl_points = 42.0
+bad_tick_range = 150.0
+
+# Calendar stand-asides (whole day, no new entries). Applied to the variants with
+# experience = "full"; the Pure Layer 1 variant stays unfiltered.
+# Decided in advance from the literature (see docs). In the frozen out-of-sample run the
+# news categories stay empty: their tracked effects are hypotheses, not filters.
+[calendar]
+fomc_day_filter = true                  # FOMC statement days (federalreserve.gov)
+bank_holiday_filter = true              # Federal Reserve bank holidays
+# Any of: FOMC_MINUTES, FED_SPEAKERS, CPI, PPI, NFP, ADP, JOBLESS_CLAIMS, PCE, GDP,
+# RETAIL_SALES, ISM, JOLTS, CONSUMER_SENTIMENT, SP_GLOBAL_PMI, REGIONAL_FED, OTHER_HIGH_IMPACT
+blocked_news_categories = []
+
+# Layer 2 switches (ExperienceConfig) for the variants with experience = "full".
+# Every rule is ON in the golden baseline. Set one to false to measure that rule alone.
+[experience]
+enable_grading = true
+enable_ath_regime = true
+enable_exhaustion_filter = true
+enable_anti_chasing = true
+enable_symbol_sl_heuristics = true
+enable_cross_index_exclusivity = true
+enable_discretionary_targets = true
+enable_partial_lot_quantization = true
+enable_dual_index_5m_alignment = true
+enable_fvg_continuation_invalidation = true
+enable_no_retrace_smt_quality = true
+enable_two_sided_session_filter = true
+enable_tp1_distance_filter = true
+enable_significant_smt_filter = true
+
+# Settings shared by every ICT variant (ICTMultiTimeframeStrategy arguments).
+[strategy]
+reward_risk_ratio = 2.0
+min_rr = 1.65
+min_tp1_rr = 0.80
+max_rr = 3.85
+partial_cut_pct = 0.30
+risk_per_trade_pct = 0.01               # sizing targets $100k x this = $1,000 (window $800-$1,100)
+use_dynamic_sizing = true
+sl_mode = "tight_1m"                    # "tight_1m" or "wide_5m"
+require_killzone = true
+max_trades_per_day = 1
+entry_start_time = 09:40:00             # NY time. The news tracking labels still use 09:40-10:30.
+entry_end_time = 10:30:00
+
+# The strategy variants. Any [strategy] key can be overridden per variant.
+# experience = "full": the [experience] and [calendar] switches above.
+# experience = "pure": every Layer 2 rule off (Layer 1 measured alone).
+# An optional [variants.<key>.experience_overrides] table changes single switches for one variant.
+[variants.pure]
+name = "ICT_PureStrategy (Fixed SL)"
+experience = "pure"
+min_grade = "B"
+enable_partials = false
+enable_trailing_sl = false
+
+[variants.exp_fixed_sl]
+name = "ICT_Strategy+Exp (Fixed SL)"
+experience = "full"
+min_grade = "A"
+enable_partials = true
+enable_trailing_sl = false
+
+[variants.allow_grade_b]
+name = "ICT_Strategy (Allow Grade B)"
+experience = "full"
+min_grade = "B"
+enable_partials = true
+enable_trailing_sl = true
+
+[variants.grade_a_only]
+name = "ICT_Strategy (Grade A/A+ Only)"
+experience = "full"
+min_grade = "A"
+enable_partials = true
+enable_trailing_sl = true
+
+[baselines.buy_and_hold]
+quantity = 1
+
+[baselines.random_entry]
+tp_multiple = 2.0                       # TP = SL x this (SL = the symbol's default_sl_points)
+entry_probability = 0.05
+quantity = 1
+seed = 42

@@ -19,9 +19,14 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from core.data_loader import load_databento_pair
 from engine.event_bus import BacktestEngine, BacktestResult
-from strategies.experience import ExperienceConfig
-from strategies.ict_multi_tf import ICTMultiTimeframeStrategy
-from main import BACKTEST_START_DATE, BACKTEST_END_DATE, FOCUS_AUDIT_DATES
+from run_config import build_engine, build_strategy, drop_bad_ticks, load_config
+
+# The gate always checks the golden-baseline settings in config/default.toml, built by the same
+# run_config builders main.py uses (here one pass per index, without cross-index arbitration).
+CONFIG = load_config()
+BACKTEST_START_DATE = CONFIG.start_date
+BACKTEST_END_DATE = CONFIG.end_date
+FOCUS_AUDIT_DATES = list(CONFIG.focus_dates)
 
 
 SNAPSHOT_PATH = PROJECT_ROOT / "tests" / "golden_baseline_snapshot.json"
@@ -108,16 +113,8 @@ def _collect_snapshot(bypass_disk_cache: bool = True) -> Dict[str, Any]:
         end_date=BACKTEST_END_DATE,
     )
 
-    es_lb = getattr(df_es_1m, "_htf_lookback_df", None)
-    nq_lb = getattr(df_nq_1m, "_htf_lookback_df", None)
-
-    df_es_1m = df_es_1m[(df_es_1m["high"] - df_es_1m["low"]) < 40.0]
-    df_nq_1m = df_nq_1m[(df_nq_1m["high"] - df_nq_1m["low"]) < 150.0]
-
-    if es_lb is not None:
-        object.__setattr__(df_es_1m, "_htf_lookback_df", es_lb[(es_lb["high"] - es_lb["low"]) < 40.0])
-    if nq_lb is not None:
-        object.__setattr__(df_nq_1m, "_htf_lookback_df", nq_lb[(nq_lb["high"] - nq_lb["low"]) < 150.0])
+    df_es_1m = drop_bad_ticks(CONFIG, "ES", df_es_1m)
+    df_nq_1m = drop_bad_ticks(CONFIG, "NQ", df_nq_1m)
 
     shared_dates_exp_fixed: Dict[Any, Any] = {}
     shared_dates_grade_b: Dict[Any, Any] = {}
@@ -138,100 +135,22 @@ def _collect_snapshot(bypass_disk_cache: bool = True) -> Dict[str, Any]:
         "symbols": {},
     }
 
-    for sym, df_prim, df_sec, default_sl in (
-        ("ES", df_es_1m, df_nq_1m, 5.5),
-        ("NQ", df_nq_1m, df_es_1m, 42.0),
+    for sym, df_prim, df_sec in (
+        ("ES", df_es_1m, df_nq_1m),
+        ("NQ", df_nq_1m, df_es_1m),
     ):
-        engine = BacktestEngine(
-            symbol=sym,
-            initial_capital=100_000.0,
-            commission_per_contract=2.00,
-            slippage_ticks=1,
-            swing_confirmation_bars=2,
-            **extra_engine_kwargs,
-        )
+        engine = build_engine(CONFIG, sym, **extra_engine_kwargs)
 
-        ict_pure = ICTMultiTimeframeStrategy(
-            stop_loss_points=default_sl,
-            reward_risk_ratio=2.0,
-            min_rr=1.65,
-            min_tp1_rr=0.80,
-            max_rr=3.85,
-            partial_cut_pct=0.30,
-            enable_partials=False,
-            enable_trailing_sl=False,
-            risk_per_trade_pct=0.01,
-            use_dynamic_sizing=True,
-            sl_mode="tight_1m",
-            min_grade="B",
-            require_killzone=True,
-            max_trades_per_day=1,
-            experience_config=ExperienceConfig.pure_strategy(),
-        )
-        ict_pure.name = "ICT_PureStrategy (Fixed SL)"
+        ict_pure = build_strategy(CONFIG, "pure", sym)
         res_pure = engine.run(df_prim, strategy=ict_pure, df_secondary=df_sec, precompute_domain=True)
 
-        ict_exp_fixed = ICTMultiTimeframeStrategy(
-            stop_loss_points=default_sl,
-            reward_risk_ratio=2.0,
-            min_rr=1.65,
-            min_tp1_rr=0.80,
-            max_rr=3.85,
-            partial_cut_pct=0.30,
-            enable_partials=True,
-            enable_trailing_sl=False,
-            risk_per_trade_pct=0.01,
-            use_dynamic_sizing=True,
-            sl_mode="tight_1m",
-            min_grade="A",
-            require_killzone=True,
-            max_trades_per_day=1,
-            shared_daily_trade_dates=shared_dates_exp_fixed,
-            experience_config=ExperienceConfig.full(),
-        )
-        ict_exp_fixed.name = "ICT_Strategy+Exp (Fixed SL)"
+        ict_exp_fixed = build_strategy(CONFIG, "exp_fixed_sl", sym, shared_daily_trade_dates=shared_dates_exp_fixed)
         res_exp_fixed = engine.run(df_prim, strategy=ict_exp_fixed, df_secondary=df_sec, precompute_domain=True)
 
-        ict_all_grades = ICTMultiTimeframeStrategy(
-            stop_loss_points=default_sl,
-            reward_risk_ratio=2.0,
-            min_rr=1.65,
-            min_tp1_rr=0.80,
-            max_rr=3.85,
-            partial_cut_pct=0.30,
-            enable_partials=True,
-            enable_trailing_sl=True,
-            risk_per_trade_pct=0.01,
-            use_dynamic_sizing=True,
-            sl_mode="tight_1m",
-            min_grade="B",
-            require_killzone=True,
-            max_trades_per_day=1,
-            shared_daily_trade_dates=shared_dates_grade_b,
-            experience_config=ExperienceConfig.full(),
-        )
-        ict_all_grades.name = "ICT_Strategy (Allow Grade B)"
+        ict_all_grades = build_strategy(CONFIG, "allow_grade_b", sym, shared_daily_trade_dates=shared_dates_grade_b)
         res_b = engine.run(df_prim, strategy=ict_all_grades, df_secondary=df_sec, precompute_domain=True)
 
-        ict_a_only = ICTMultiTimeframeStrategy(
-            stop_loss_points=default_sl,
-            reward_risk_ratio=2.0,
-            min_rr=1.65,
-            min_tp1_rr=0.80,
-            max_rr=3.85,
-            partial_cut_pct=0.30,
-            enable_partials=True,
-            enable_trailing_sl=True,
-            risk_per_trade_pct=0.01,
-            use_dynamic_sizing=True,
-            sl_mode="tight_1m",
-            min_grade="A",
-            require_killzone=True,
-            max_trades_per_day=1,
-            shared_daily_trade_dates=shared_dates_grade_a,
-            experience_config=ExperienceConfig.full(),
-        )
-        ict_a_only.name = "ICT_Strategy (Grade A/A+ Only)"
+        ict_a_only = build_strategy(CONFIG, "grade_a_only", sym, shared_daily_trade_dates=shared_dates_grade_a)
         res_a = engine.run(df_prim, strategy=ict_a_only, df_secondary=df_sec, precompute_domain=True)
 
         focus_dates = FOCUS_AUDIT_DATES or []
@@ -420,7 +339,7 @@ def main() -> int:
     print(f"🔒 FOCUS-DATES-ONLY GATE — {len(FOCUS_DATE_SET)} locked dates, matched by entry date (index-shift immune)")
     print("=" * 100)
     if not FOCUS_DATE_SET:
-        print("⚠️  FOCUS GATE VACUOUS: FOCUS_AUDIT_DATES is empty in main.py — nothing was compared.")
+        print("⚠️  FOCUS GATE VACUOUS: FOCUS_AUDIT_DATES is empty in config/default.toml — nothing was compared.")
     elif focus_trade_count == 0:
         print("⚠️  FOCUS GATE VACUOUS: snapshot holds 0 trades on the Focus Dates — nothing was compared.")
     elif focus_ok:

@@ -1,70 +1,61 @@
 # Copyright (C) 2026 Kyrylo Homberh
 # SPDX-License-Identifier: AGPL-3.0-only
 
-from dataclasses import replace
+import argparse
 from pathlib import Path
 from typing import Dict, Optional, Tuple, List, Any
 import numpy as np
 import pandas as pd
 
 from core.data_loader import load_historical_data, load_databento_pair
-from engine.event_bus import BacktestEngine, BacktestResult
-from strategies.base import BuyAndHoldStrategy, RandomEntryStrategy
-from strategies.experience import ExperienceConfig, ICTExperienceLayer
+from engine.event_bus import BacktestResult
+from strategies.experience import ICTExperienceLayer
 from strategies.ict_multi_tf import ICTMultiTimeframeStrategy
 from strategies.news_calendar import print_news_effect_report
+from run_config import (
+    RunConfig,
+    build_baselines,
+    build_engine,
+    build_strategy,
+    drop_bad_ticks,
+    load_config,
+)
 
 # ==============================================================================
-# 📅 BACKTEST DATE RANGE & ABLATION CONFIGURATION
+# 📅 RUN SETTINGS: loaded from config/default.toml (see run_config.py)
 # ==============================================================================
-USE_DATABENTO_5Y: bool = True
-BACKTEST_START_DATE: Optional[str] = "2026-09-29"
-BACKTEST_END_DATE: Optional[str] = "2026-10-27 17:00:00"
+# Every setting (dates, audit mode, calendar switches, Layer 2 switches, strategy variants,
+# costs, baselines) lives in the config file. Run another file with:
+#     .venv/Scripts/python.exe main.py --config config/my_run.toml
+# The module-level names below are kept so scripts can still override them, e.g.
+#     import main; main.BACKTEST_END_DATE = "2026-10-30 17:00:00"; main.main()
+CONFIG: RunConfig
+USE_DATABENTO_5Y: bool
+BACKTEST_START_DATE: Optional[str]
+BACKTEST_END_DATE: Optional[str]
+RUN_ABLATION_COMPARISON: bool
+PRINT_NEWS_TRACKING: bool
+AUDIT_MODE: str  # "FOCUS" (9 focus dates), "NON_FOCUS" (audited non-focus dates) or "ALL"
+FOCUS_AUDIT_DATES: Optional[List[str]]  # verified 1-to-1 against the TradingView journal
+NON_FOCUS_AUDIT_DATES: List[str]
 
-# Toggle side-by-side 3-layer ablation variants in the summary table:
-#   1. Layer 1 Only:   Pure Strategy + Fixed SL (Experience OFF, Partials OFF, Trailing OFF)
-#   2. Layer 1 + 2:    Strategy + Experience + Fixed SL (Experience ON, Partials ON, Trailing OFF)
-#   3. Layer 1 + 2 + 3: Full System (Golden Baseline: Experience ON, Partials ON, Trailing ON)
-RUN_ABLATION_COMPARISON: bool = True
 
-# Calendar stand-asides (whole day, no new entries), see strategies/news_calendar.py.
-# Apply to the Experience-layer variants; the Pure Layer 1 variant stays unfiltered.
-ENABLE_FOMC_DAY_FILTER: bool = True      # FOMC statement days (federalreserve.gov)
-ENABLE_BANK_HOLIDAY_FILTER: bool = True  # Federal Reserve bank holidays
-# USD high-impact news categories to stand aside on (all tracked, none blocked by default).
-# Choose from news_calendar.BLOCKABLE_NEWS_CATEGORIES, e.g. ("CPI", "NFP").
-BLOCKED_NEWS_CATEGORIES: Tuple[str, ...] = ()
-# Print the tracking-only table of trades grouped by the news on their day.
-PRINT_NEWS_TRACKING: bool = True
+def apply_config(cfg: RunConfig) -> None:
+    """Make `cfg` the active configuration (sets the module-level run settings)."""
+    global CONFIG, USE_DATABENTO_5Y, BACKTEST_START_DATE, BACKTEST_END_DATE
+    global RUN_ABLATION_COMPARISON, PRINT_NEWS_TRACKING, AUDIT_MODE, FOCUS_AUDIT_DATES, NON_FOCUS_AUDIT_DATES
+    CONFIG = cfg
+    USE_DATABENTO_5Y = cfg.use_databento_5y
+    BACKTEST_START_DATE = cfg.start_date
+    BACKTEST_END_DATE = cfg.end_date
+    RUN_ABLATION_COMPARISON = cfg.run_ablation_comparison
+    PRINT_NEWS_TRACKING = cfg.print_news_tracking
+    AUDIT_MODE = cfg.audit_mode
+    FOCUS_AUDIT_DATES = list(cfg.focus_dates)
+    NON_FOCUS_AUDIT_DATES = list(cfg.non_focus_dates)
 
-# Audit log filter mode: "FOCUS" (9 focus dates), "NON_FOCUS" (Phase 2 false-positive review), or "ALL"
-AUDIT_MODE: str = "NON_FOCUS"
 
-# Focus dates from your manual TradingView journal
-FOCUS_AUDIT_DATES: Optional[List[str]] = [
-    "2026-10-01",
-    "2026-10-02",
-    "2026-10-06",
-    "2026-10-08",
-    "2026-10-13",
-    "2026-10-14",
-    "2026-10-16",
-    "2026-10-21",
-    "2026-10-26",
-]
-
-# Non-focus dates under audit
-NON_FOCUS_AUDIT_DATES: List[str] = [
-    "2026-09-29",
-    "2026-09-30",
-    "2026-10-05",
-    "2026-10-07",
-    "2026-10-09",
-    "2026-10-12",
-    "2026-10-19",
-    "2026-10-23",
-    "2026-10-27",
-]
+apply_config(load_config())
 
 def generate_synthetic_pair_data(
     es_path: Path, nq_path: Path, num_bars: int = 1500
@@ -262,15 +253,6 @@ def _print_tradingview_audit_log(
     print("#" * 105 + "\n")
 
 
-def _full_experience_config() -> ExperienceConfig:
-    return replace(
-        ExperienceConfig.full(),
-        enable_fomc_day_filter=ENABLE_FOMC_DAY_FILTER,
-        enable_bank_holiday_filter=ENABLE_BANK_HOLIDAY_FILTER,
-        blocked_news_categories=tuple(BLOCKED_NEWS_CATEGORIES),
-    )
-
-
 def run_backtest_suite(es_path: Path, nq_path: Path) -> None:
     print("1. Loading 1-minute historical data (ES & NQ)...")
     if USE_DATABENTO_5Y:
@@ -283,50 +265,24 @@ def run_backtest_suite(es_path: Path, nq_path: Path) -> None:
         df_es_1m = load_historical_data(es_path, start_date=BACKTEST_START_DATE, end_date=BACKTEST_END_DATE)
         df_nq_1m = load_historical_data(nq_path, start_date=BACKTEST_START_DATE, end_date=BACKTEST_END_DATE)
 
-    es_lb = getattr(df_es_1m, "_htf_lookback_df", None)
-    nq_lb = getattr(df_nq_1m, "_htf_lookback_df", None)
-
-    df_es_1m = df_es_1m[(df_es_1m["high"] - df_es_1m["low"]) < 40.0]
-    df_nq_1m = df_nq_1m[(df_nq_1m["high"] - df_nq_1m["low"]) < 150.0]
-
-    if es_lb is not None:
-        object.__setattr__(df_es_1m, "_htf_lookback_df", es_lb[(es_lb["high"] - es_lb["low"]) < 40.0])
-    if nq_lb is not None:
-        object.__setattr__(df_nq_1m, "_htf_lookback_df", nq_lb[(nq_lb["high"] - nq_lb["low"]) < 150.0])
+    df_es_1m = drop_bad_ticks(CONFIG, "ES", df_es_1m)
+    df_nq_1m = drop_bad_ticks(CONFIG, "NQ", df_nq_1m)
 
     print(
         f"   ES Range: {df_es_1m.index[0]} -> {df_es_1m.index[-1]} ({len(df_es_1m)} bars)\n"
         f"   NQ Range: {df_nq_1m.index[0]} -> {df_nq_1m.index[-1]} ({len(df_nq_1m)} bars)"
     )
 
-    engines = {
-        "ES": BacktestEngine(
-            symbol="ES",
-            initial_capital=100_000.0,
-            commission_per_contract=2.00,
-            slippage_ticks=1,
-            swing_confirmation_bars=2,
-        ),
-        "NQ": BacktestEngine(
-            symbol="NQ",
-            initial_capital=100_000.0,
-            commission_per_contract=2.00,
-            slippage_ticks=1,
-            swing_confirmation_bars=2,
-        ),
-    }
+    engines = {sym: build_engine(CONFIG, sym) for sym in ("ES", "NQ")}
 
     def _run_cross_index_pair(
-        strat_name: str,
-        make_strategy_fn,
+        variant_key: str,
     ) -> Tuple[BacktestResult, ICTMultiTimeframeStrategy, BacktestResult, ICTMultiTimeframeStrategy]:
         # Pass 1: Independent discovery (no ES-first bias)
-        s_es_p1 = make_strategy_fn(5.5, None)
-        s_es_p1.name = strat_name
+        s_es_p1 = build_strategy(CONFIG, variant_key, "ES")
         r_es_p1 = engines["ES"].run(df_es_1m, strategy=s_es_p1, df_secondary=df_nq_1m, precompute_domain=True)
 
-        s_nq_p1 = make_strategy_fn(42.0, None)
-        s_nq_p1.name = strat_name
+        s_nq_p1 = build_strategy(CONFIG, variant_key, "NQ")
         r_nq_p1 = engines["NQ"].run(df_nq_1m, strategy=s_nq_p1, df_secondary=df_es_1m, precompute_domain=True)
 
         # Arbitrate dates where both ES and NQ triggered (time lead -> leader vs. consolidator)
@@ -335,131 +291,41 @@ def run_backtest_suite(es_path: Path, nq_path: Path) -> None:
         )
 
         # Pass 2: Locked portfolio run (instant — domain already cached in RAM)
-        s_es = make_strategy_fn(5.5, blocked_for_es)
-        s_es.name = strat_name
+        s_es = build_strategy(CONFIG, variant_key, "ES", shared_daily_trade_dates=blocked_for_es)
         r_es = engines["ES"].run(df_es_1m, strategy=s_es, df_secondary=df_nq_1m, precompute_domain=True)
 
-        s_nq = make_strategy_fn(42.0, blocked_for_nq)
-        s_nq.name = strat_name
+        s_nq = build_strategy(CONFIG, variant_key, "NQ", shared_daily_trade_dates=blocked_for_nq)
         r_nq = engines["NQ"].run(df_nq_1m, strategy=s_nq, df_secondary=df_es_1m, precompute_domain=True)
         return r_es, s_es, r_nq, s_nq
 
     es_results: List[BacktestResult] = []
     nq_results: List[BacktestResult] = []
 
-    for sym, df_prim, default_sl, bucket in (
-        ("ES", df_es_1m, 5.5, es_results),
-        ("NQ", df_nq_1m, 42.0, nq_results),
+    for sym, df_prim, bucket in (
+        ("ES", df_es_1m, es_results),
+        ("NQ", df_nq_1m, nq_results),
     ):
         print(f"\n2. Running Baselines for {sym}...")
-        bucket.append(engines[sym].run(df_prim, strategy=BuyAndHoldStrategy(quantity=1), precompute_domain=False))
-        bucket.append(
-            engines[sym].run(
-                df_prim,
-                strategy=RandomEntryStrategy(
-                    stop_loss_points=default_sl,
-                    take_profit_points=default_sl * 2.0,
-                    quantity=1,
-                    seed=42,
-                ),
-                precompute_domain=False,
-            )
-        )
+        for baseline in build_baselines(CONFIG, sym):
+            bucket.append(engines[sym].run(df_prim, strategy=baseline, precompute_domain=False))
 
     if RUN_ABLATION_COMPARISON:
-        for sym, df_prim, df_sec, default_sl, bucket in (
-            ("ES", df_es_1m, df_nq_1m, 5.5, es_results),
-            ("NQ", df_nq_1m, df_es_1m, 42.0, nq_results),
+        for sym, df_prim, df_sec, bucket in (
+            ("ES", df_es_1m, df_nq_1m, es_results),
+            ("NQ", df_nq_1m, df_es_1m, nq_results),
         ):
-            ict_pure = ICTMultiTimeframeStrategy(
-                stop_loss_points=default_sl,
-                reward_risk_ratio=2.0,
-                min_rr=1.65,
-                min_tp1_rr=0.80,
-                max_rr=3.85,
-                partial_cut_pct=0.30,
-                enable_partials=False,
-                enable_trailing_sl=False,
-                risk_per_trade_pct=0.01,
-                use_dynamic_sizing=True,
-                sl_mode="tight_1m",
-                min_grade="B",
-                require_killzone=True,
-                max_trades_per_day=1,
-                experience_config=ExperienceConfig.pure_strategy(),
-            )
-            ict_pure.name = "ICT_PureStrategy (Fixed SL)"
+            ict_pure = build_strategy(CONFIG, "pure", sym)
             bucket.append(engines[sym].run(df_prim, strategy=ict_pure, df_secondary=df_sec, precompute_domain=True))
 
-        r_es_ef, _, r_nq_ef, _ = _run_cross_index_pair(
-            "ICT_Strategy+Exp (Fixed SL)",
-            lambda sl, shared: ICTMultiTimeframeStrategy(
-                stop_loss_points=sl,
-                reward_risk_ratio=2.0,
-                min_rr=1.65,
-                min_tp1_rr=0.80,
-                max_rr=3.85,
-                partial_cut_pct=0.30,
-                enable_partials=True,
-                enable_trailing_sl=False,
-                risk_per_trade_pct=0.01,
-                use_dynamic_sizing=True,
-                sl_mode="tight_1m",
-                min_grade="A",
-                require_killzone=True,
-                max_trades_per_day=1,
-                shared_daily_trade_dates=shared,
-                experience_config=_full_experience_config(),
-            ),
-        )
+        r_es_ef, _, r_nq_ef, _ = _run_cross_index_pair("exp_fixed_sl")
         es_results.append(r_es_ef)
         nq_results.append(r_nq_ef)
 
-    r_es_b, _, r_nq_b, _ = _run_cross_index_pair(
-        "ICT_Strategy (Allow Grade B)",
-        lambda sl, shared: ICTMultiTimeframeStrategy(
-            stop_loss_points=sl,
-            reward_risk_ratio=2.0,
-            min_rr=1.65,
-            min_tp1_rr=0.80,
-            max_rr=3.85,
-            partial_cut_pct=0.30,
-            enable_partials=True,
-            enable_trailing_sl=True,
-            risk_per_trade_pct=0.01,
-            use_dynamic_sizing=True,
-            sl_mode="tight_1m",
-            min_grade="B",
-            require_killzone=True,
-            max_trades_per_day=1,
-            shared_daily_trade_dates=shared,
-            experience_config=_full_experience_config(),
-        ),
-    )
+    r_es_b, _, r_nq_b, _ = _run_cross_index_pair("allow_grade_b")
     es_results.append(r_es_b)
     nq_results.append(r_nq_b)
 
-    r_es_a, strat_es_a, r_nq_a, strat_nq_a = _run_cross_index_pair(
-        "ICT_Strategy (Grade A/A+ Only)",
-        lambda sl, shared: ICTMultiTimeframeStrategy(
-            stop_loss_points=sl,
-            reward_risk_ratio=2.0,
-            min_rr=1.65,
-            min_tp1_rr=0.80,
-            max_rr=3.85,
-            partial_cut_pct=0.30,
-            enable_partials=True,
-            enable_trailing_sl=True,
-            risk_per_trade_pct=0.01,
-            use_dynamic_sizing=True,
-            sl_mode="tight_1m",
-            min_grade="A",
-            require_killzone=True,
-            max_trades_per_day=1,
-            shared_daily_trade_dates=shared,
-            experience_config=_full_experience_config(),
-        ),
-    )
+    r_es_a, strat_es_a, r_nq_a, strat_nq_a = _run_cross_index_pair("grade_a_only")
     es_results.append(r_es_a)
     nq_results.append(r_nq_a)
 
@@ -497,7 +363,10 @@ def run_backtest_suite(es_path: Path, nq_path: Path) -> None:
         print_news_effect_report([r for r in all_results if r.strategy_name.startswith("ICT_")])
 
 
-def main() -> None:
+def main(config_path: Optional[str] = None) -> None:
+    if config_path is not None:
+        apply_config(load_config(config_path))
+    print(f"Config: {CONFIG.path}")
     data_dir = Path("data")
     es_data_path = data_dir / "es_1m_sample.csv"
     nq_data_path = data_dir / "nq_1m_sample.csv"
@@ -508,4 +377,10 @@ def main() -> None:
     run_backtest_suite(es_data_path, nq_data_path)
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Run the ICT backtest suite.")
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="TOML settings file (default: config/default.toml, the golden baseline)",
+    )
+    main(parser.parse_args().config)
