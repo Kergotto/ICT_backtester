@@ -1018,11 +1018,20 @@ def detect_smt_divergence(
             ("NQ", "SwingHigh"): _parent_keys(df_nq, "SwingHigh"), ("NQ", "SwingLow"): _parent_keys(df_nq, "SwingLow"),
         }
 
+    # Memoized per (index, kind, swing time, price): the same reference swings are re-checked for
+    # every candidate, and Timestamp.floor dominated the cold build (~1M calls per month).
+    deep_side_cache: Dict[Tuple[str, str, Any, float], bool] = {}
+
+    def _deep_side_ok(asset: str, kind: str, t, px: float) -> bool:
+        key = (asset, kind, t, px)
+        hit = deep_side_cache.get(key)
+        if hit is None:
+            hit = (_ts_to_ns(pd.Timestamp(t).floor("h")), round(float(px), 2)) in deep_ref_keys[(asset, kind)]
+            deep_side_cache[key] = hit
+        return hit
+
     def _is_deep_ref_ok(kind: str, es_t, es_px: float, nq_t, nq_px: float) -> bool:
-        return (
-            (_ts_to_ns(pd.Timestamp(es_t).floor("h")), round(float(es_px), 2)) in deep_ref_keys[("ES", kind)]
-            and (_ts_to_ns(pd.Timestamp(nq_t).floor("h")), round(float(nq_px), 2)) in deep_ref_keys[("NQ", kind)]
-        )
+        return _deep_side_ok("ES", kind, es_t, es_px) and _deep_side_ok("NQ", kind, nq_t, nq_px)
 
     es_times_ns = _index_to_ns(df_es.index).tolist() if not df_es.empty else []
     es_times_list = df_es.index.tolist() if not df_es.empty else []

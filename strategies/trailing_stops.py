@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from typing import Optional
 import pandas as pd
 
-from engine.event_bus import BarContext
+from engine.event_bus import BarContext, history_rows, swings_since
 from engine.broker import SimulatedBroker
 from engine.portfolio import Portfolio, Position
 
@@ -117,7 +117,7 @@ class ICTStructuralTrailingStop(BaseTrailingStopManager):
         if not has_planned_partials and progress_to_full_tp >= 0.80 and not already_trailed_once:
             if pos.direction == "LONG":
                 be_swings = [
-                    s for s in ctx.confirmed_swings
+                    s for s in swings_since(ctx.confirmed_swings, pos.entry_time)
                     if s["type"] == "SwingLow"
                        and s["time"] >= pos.entry_time
                        and (pos.entry_price - 0.15 * risk_pts) <= float(s["price"]) <= (
@@ -134,7 +134,7 @@ class ICTStructuralTrailingStop(BaseTrailingStopManager):
                         )
             else:
                 be_swings = [
-                    s for s in ctx.confirmed_swings
+                    s for s in swings_since(ctx.confirmed_swings, pos.entry_time)
                     if s["type"] == "SwingHigh"
                        and s["time"] >= pos.entry_time
                        and (pos.entry_price - 0.35 * risk_pts) <= float(s["price"]) <= (
@@ -190,7 +190,7 @@ class ICTStructuralTrailingStop(BaseTrailingStopManager):
                 if not inv_times:
                     continue
                 inv_ts = inv_times[-1]
-                post_inv_df = ctx.history_df[(ctx.history_df.index > inv_ts) & (ctx.history_df.index < ctx.timestamp)]
+                post_inv_df = history_rows(ctx, lo=inv_ts, lo_inclusive=False, hi=ctx.timestamp, hi_inclusive=False)
                 if len(post_inv_df) < 2:
                     continue
                 if pos.direction == "LONG":
@@ -270,7 +270,7 @@ class ICTStructuralTrailingStop(BaseTrailingStopManager):
                 and any(pe.get("label") == "TP1" and pe["time"] < last_trail_ts for pe in pos.partial_exits)
         )
 
-        window_df = ctx.history_df[ctx.history_df.index > eff_window_start]
+        window_df = history_rows(ctx, lo=eff_window_start, lo_inclusive=False)
         if len(window_df) < 2:
             return
 
@@ -285,11 +285,11 @@ class ICTStructuralTrailingStop(BaseTrailingStopManager):
             if pos.direction == "LONG":
                 peak_ts = prior_sub["high"].idxmax()
                 if peak_ts > window_df.index[1] and peak_ts < prior_sub.index[-1]:
-                    window_df = ctx.history_df[ctx.history_df.index >= peak_ts]
+                    window_df = history_rows(ctx, lo=peak_ts)
             else:
                 trough_ts = prior_sub["low"].idxmin()
                 if trough_ts > window_df.index[1] and trough_ts < prior_sub.index[-1]:
-                    window_df = ctx.history_df[ctx.history_df.index >= trough_ts]
+                    window_df = history_rows(ctx, lo=trough_ts)
 
         if len(window_df) < 2:
             return
@@ -317,7 +317,7 @@ class ICTStructuralTrailingStop(BaseTrailingStopManager):
             if leg_ext is not None and leg_ext[0] > pullback_low and pos.stop_loss < pos.entry_price:
                 leg_pivot_ts = window_df.iloc[:-1]["high"].idxmax()
                 leg_swept_cluster = sum(
-                    1 for s in ctx.confirmed_swings
+                    1 for s in swings_since(ctx.confirmed_swings, pullback_time)
                     if s["type"] == "SwingLow"
                     and pullback_time < s["time"] < leg_pivot_ts
                     and float(s["price"]) > leg_ext[0]
@@ -328,7 +328,7 @@ class ICTStructuralTrailingStop(BaseTrailingStopManager):
                 last_leg_anchor = True
 
             prior_swings = [
-                s for s in ctx.confirmed_swings
+                s for s in swings_since(ctx.confirmed_swings, eff_window_start)
                 if s["type"] == "SwingLow" and eff_window_start <= s["time"] < pullback_time
             ]
             min_cluster_swings = 1 if already_trailed_after_tp1 else 2
@@ -400,7 +400,7 @@ class ICTStructuralTrailingStop(BaseTrailingStopManager):
             if leg_ext is not None and leg_ext[0] < pullback_high and pos.stop_loss > pos.entry_price:
                 leg_pivot_ts = window_df.iloc[:-1]["low"].idxmin()
                 leg_swept_cluster = sum(
-                    1 for s in ctx.confirmed_swings
+                    1 for s in swings_since(ctx.confirmed_swings, pullback_time)
                     if s["type"] == "SwingHigh"
                     and pullback_time < s["time"] < leg_pivot_ts
                     and float(s["price"]) < leg_ext[0]
@@ -412,7 +412,7 @@ class ICTStructuralTrailingStop(BaseTrailingStopManager):
 
             prior_swing_start = pos.entry_time if already_trailed_after_tp1 else eff_window_start
             prior_swings = [
-                s for s in ctx.confirmed_swings
+                s for s in swings_since(ctx.confirmed_swings, prior_swing_start)
                 if s["type"] == "SwingHigh" and prior_swing_start <= s["time"] < pullback_time
             ]
             min_cluster_swings = 1 if already_trailed_after_tp1 else 2

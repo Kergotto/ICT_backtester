@@ -7,7 +7,7 @@ import pandas as pd
 
 from domain.fvg import FairValueGap, find_fvg_continuation_break
 from domain.liquidity import SessionManager
-from engine.event_bus import BarContext
+from engine.event_bus import BarContext, history_rows
 from engine.broker import SimulatedBroker
 from engine.portfolio import Portfolio
 from strategies.base import BaseStrategy
@@ -291,8 +291,7 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
         continuation that spent the FVG. (Excluding it also keeps this zero-lookahead.)
         """
         tf = pd.Timedelta(minutes=tf_minutes)
-        hist = ctx.history_df
-        sub = hist[hist.index >= (fvg.creation_time - 2 * tf)]
+        sub = history_rows(ctx, lo=fvg.creation_time - 2 * tf)
         if sub.empty:
             return None
         if tf_minutes > 1:

@@ -1,9 +1,11 @@
 # Copyright (C) 2026 Kyrylo Homberh
 # SPDX-License-Identifier: AGPL-3.0-only
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Any, Tuple
 from datetime import time as dtime
+from itertools import islice
 import bisect
 import hashlib
 import pickle
@@ -64,6 +66,11 @@ def _annotate_smt_swept_liquidity(
     Uses only candles at/before the swept swing, so it adds no lookahead.
     """
     swings_cache: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    # Price-sorted indexes so each SMT only looks at levels at its swept price (exact-equality
+    # checks below are unchanged; the +/-1e-5 window is a superset of their 1e-6 tolerance).
+    price_eps = 1e-5
+    swing_px_index: Dict[Tuple[str, str, str], Tuple[List[float], List[Dict[str, Any]]]] = {}
+    macro_px_index: Dict[Tuple[str, bool], Tuple[List[float], List[Tuple[float, Any]]]] = {}
 
     def tf_swings(asset: str, tf: str) -> List[Dict[str, Any]]:
         key = (asset, tf)
@@ -73,6 +80,32 @@ def _annotate_smt_swept_liquidity(
                 detect_htf_swings(resample_tv_timeframe(df, tf)) if df is not None and len(df) >= 3 else []
             )
         return swings_cache[key]
+
+    def swings_at_price(asset: str, tf: str, sw_type: str, lvl: float) -> List[Dict[str, Any]]:
+        key = (asset, tf, sw_type)
+        if key not in swing_px_index:
+            rows = sorted(
+                ((float(sw["price"]), i, sw) for i, sw in enumerate(tf_swings(asset, tf)) if sw["type"] == sw_type),
+                key=lambda r: (r[0], r[1]),
+            )
+            swing_px_index[key] = ([r[0] for r in rows], [r[2] for r in rows])
+        prices, sws = swing_px_index[key]
+        return sws[bisect.bisect_left(prices, lvl - price_eps):bisect.bisect_right(prices, lvl + price_eps)]
+
+    def macros_at_price(asset: str, is_bsl: bool, lvl: float) -> List[Tuple[float, Any]]:
+        if (asset, is_bsl) not in macro_px_index:
+            rows: Dict[bool, List[Tuple[float, Any]]] = {True: [], False: []}
+            for mp in macro_by_asset.get(asset, []):
+                try:
+                    p_type, _sess, m_price, m_time = extract_macro_dict_fields(mp)
+                except Exception:
+                    continue
+                rows[p_type == "BSL"].append((m_price, m_time))
+            for side, lst in rows.items():
+                lst.sort(key=lambda r: r[0])
+                macro_px_index[(asset, side)] = ([r[0] for r in lst], lst)
+        prices, entries = macro_px_index[(asset, is_bsl)]
+        return entries[bisect.bisect_left(prices, lvl - price_eps):bisect.bisect_right(prices, lvl + price_eps)]
 
     for ev in smt_events:
         tf = str(ev.get("timeframe", ""))
@@ -93,12 +126,8 @@ def _annotate_smt_swept_liquidity(
         want_bsl = "BEARISH" in str(ev.get("type", "")).upper()
 
         is_session_level = False
-        for mp in macro_by_asset.get(asset, []):
-            try:
-                p_type, _sess, m_price, m_time = extract_macro_dict_fields(mp)
-            except Exception:
-                continue
-            if (p_type == "BSL") == want_bsl and abs(m_price - lvl) < 1e-6 and m_time <= swept_time:
+        for m_price, m_time in macros_at_price(asset, want_bsl, lvl):
+            if abs(m_price - lvl) < 1e-6 and m_time <= swept_time:
                 is_session_level = True
                 break
         if is_session_level:
@@ -108,7 +137,7 @@ def _annotate_smt_swept_liquidity(
         sw_type = "SwingHigh" if want_bsl else "SwingLow"
         for htf in ("1h", "15min"):
             match = [
-                sw for sw in tf_swings(asset, htf)
+                sw for sw in swings_at_price(asset, htf, sw_type, lvl)
                 if sw["type"] == sw_type and abs(float(sw["price"]) - lvl) < 1e-6 and sw["time"] <= swept_time
             ]
             if match:
@@ -124,7 +153,7 @@ def _annotate_smt_swept_liquidity(
             ev["swept_5m_swing"] = any(
                 sw["type"] == sw_type and abs(float(sw["price"]) - lvl) < 1e-6
                 and sw["time"] <= swept_time and sw["time"] + pd.Timedelta(minutes=10) <= confirmed_by
-                for sw in tf_swings(asset, "5min")
+                for sw in swings_at_price(asset, "5min", sw_type, lvl)
             )
 
         # NY session high/low: the swept swing formed in the NY session (>= 09:30) and nothing in
@@ -133,7 +162,14 @@ def _annotate_smt_swept_liquidity(
         df_a = df_by_asset.get(asset)
         if df_a is not None and (st.hour, st.minute) >= (9, 30) and st.hour < 17:
             ny_open = st.replace(hour=9, minute=30, second=0, microsecond=0)
-            seg = df_a[(df_a.index >= ny_open) & (df_a.index <= pd.Timestamp(ev["time"]))]
+            if df_a.index.is_monotonic_increasing:
+                # Same rows as the boolean mask below, without scanning the whole history per SMT.
+                seg = df_a.iloc[
+                    df_a.index.searchsorted(ny_open, side="left"):
+                    df_a.index.searchsorted(pd.Timestamp(ev["time"]), side="right")
+                ]
+            else:
+                seg = df_a[(df_a.index >= ny_open) & (df_a.index <= pd.Timestamp(ev["time"]))]
             after = seg[seg.index > st]
             brk = after[(after["high"] > lvl) if want_bsl else (after["low"] < lvl)]
             pre = seg[seg.index < (brk.index[0] if len(brk) else pd.Timestamp(ev["time"]))]
@@ -152,11 +188,25 @@ def _drop_redundant_revived_pools(catalog: List[Dict[str, Any]], price_tol: floa
     E.g. Oct 16 NQ: revived 15m 30085.50 duplicates the structural 15m 09:00 high @ 30085.75,
     while Oct 9 ES revived 15m 09:00 @ 7845.25 stays (the 7844.00 pool is the 09:30 candle).
     """
+    # Candidates per pool type, sorted by creation ns: a match must be created within one candle of
+    # the revived pool, so only that window is checked (the whole catalog was quadratic over years).
+    by_type: Dict[str, List[Tuple[int, int]]] = {}
+    for seq, o in enumerate(catalog):
+        if not o.get("revived_after_taken", False) and o.get("version_end") is None:
+            by_type.setdefault(o["pool_type"], []).append((_ts_to_ns(o["pool"].creation_time), seq))
+    for lst in by_type.values():
+        lst.sort()
+
     keep: List[Dict[str, Any]] = []
     for e in catalog:
         if e.get("revived_after_taken", False):
             e_cre = e["pool"].creation_time
             same_candle_s = pd.Timedelta(str(e.get("timeframe") or "15min")).total_seconds()
+            e_ns = _ts_to_ns(e_cre)
+            win_ns = int(same_candle_s * 1_000_000_000) + 60_000_000_000
+            lst = by_type.get(e["pool_type"], [])
+            lo = bisect.bisect_left(lst, (e_ns - win_ns, -1))
+            hi = bisect.bisect_right(lst, (e_ns + win_ns, len(catalog)))
             redundant = any(
                 o is not e
                 and not o.get("revived_after_taken", False)
@@ -165,7 +215,7 @@ def _drop_redundant_revived_pools(catalog: List[Dict[str, Any]], price_tol: floa
                 and abs(float(o["price"]) - float(e["price"])) <= price_tol
                 and abs((o["pool"].creation_time - e_cre).total_seconds()) < same_candle_s
                 and (o.get("first_touch_time") is None or o["first_touch_time"] >= e_cre)
-                for o in catalog
+                for o in (catalog[seq] for _, seq in lst[lo:hi])
             )
             if redundant:
                 continue
@@ -256,6 +306,112 @@ class BarContext:
     liquidity_taken_by_dir: Dict[str, str] = field(default_factory=lambda: {"LONG": "LOW", "SHORT": "LOW"})
     session_taken_pools: List[str] = field(default_factory=list)
     session_taken_by_dir: Dict[str, List[str]] = field(default_factory=lambda: {"LONG": [], "SHORT": []})
+
+
+class _HistoryPrefix:
+    """The first `end` rows of a DataFrame (closed bars up to the current one), sliced lazily.
+
+    Most bars never read ctx.history_df, and building a pandas slice per bar was the largest
+    cost of a warm run. The engine passes this marker; the first read of ctx.history_df turns it
+    into exactly `df.iloc[:end]`, the same frame the engine used to build eagerly.
+    """
+    __slots__ = ("df", "end")
+
+    def __init__(self, df: pd.DataFrame, end: int) -> None:
+        self.df = df
+        self.end = end
+
+
+def _bar_ctx_history_get(self: BarContext) -> pd.DataFrame:
+    h = self.__dict__["_history_df"]
+    if isinstance(h, _HistoryPrefix):
+        h = h.df.iloc[: h.end]
+        self.__dict__["_history_df"] = h
+    return h
+
+
+def _bar_ctx_history_set(self: BarContext, value: Any) -> None:
+    self.__dict__["_history_df"] = value
+
+
+BarContext.history_df = property(_bar_ctx_history_get, _bar_ctx_history_set)  # type: ignore[assignment]
+# True when ctx.history_df has a sorted (monotonic increasing) time index; set by the engine.
+# Contexts built by hand (tests) keep False, so history_rows() falls back to boolean masks.
+BarContext.history_sorted = False  # type: ignore[attr-defined]
+
+
+class _ListPrefix(Sequence):
+    """Read-only view of the first `end` items of a list, ordered by time (`times_ns`).
+
+    Replaces `items[:end]`, which copied every visible swing since the run start on every bar
+    (quadratic over a multi-year run). Indexing, slicing (returns a list), iteration, len and
+    truth value behave like the copied list.
+    """
+    __slots__ = ("_items", "_end", "_times_ns")
+
+    def __init__(self, items: List[Any], end: int, times_ns: Optional[List[int]] = None) -> None:
+        self._items = items
+        self._end = end
+        self._times_ns = times_ns
+
+    def __len__(self) -> int:
+        return self._end
+
+    def __getitem__(self, idx):  # type: ignore[override]
+        if isinstance(idx, slice):
+            start, stop, step = idx.indices(self._end)
+            if step == 1:
+                return self._items[start:stop] if start < stop else []
+            return [self._items[j] for j in range(start, stop, step)]
+        if idx < 0:
+            idx += self._end
+        if not 0 <= idx < self._end:
+            raise IndexError("list index out of range")
+        return self._items[idx]
+
+    def __iter__(self):
+        return islice(self._items, self._end)
+
+    def __repr__(self) -> str:
+        return repr(self._items[:self._end])
+
+
+def swings_since(swings: Any, t_lo: Any) -> Any:
+    """The swings that can satisfy `s["time"] >= t_lo` (or `> t_lo`), in their original order.
+
+    For an engine view (time-sorted) this is the suffix found by bisect; otherwise the input
+    itself. Callers keep their full filter, so the result is identical either way.
+    """
+    if isinstance(swings, _ListPrefix) and swings._times_ns is not None and isinstance(t_lo, pd.Timestamp) and not pd.isna(t_lo):
+        k = bisect.bisect_left(swings._times_ns, _ts_to_ns(t_lo), 0, swings._end)
+        return swings._items[k:swings._end]
+    return swings
+
+
+def history_rows(
+        ctx: "BarContext",
+        lo: Optional[pd.Timestamp] = None,
+        hi: Optional[pd.Timestamp] = None,
+        lo_inclusive: bool = True,
+        hi_inclusive: bool = True,
+) -> pd.DataFrame:
+    """Rows of ctx.history_df with lo <= / < index <= / < hi (same rows as the boolean mask).
+
+    On the engine's sorted history this is a searchsorted slice instead of a mask over the whole
+    history (which grows with the run length).
+    """
+    df = ctx.history_df
+    if not getattr(ctx, "history_sorted", False):
+        mask = np.ones(len(df), dtype=bool)
+        if lo is not None:
+            mask &= (df.index >= lo) if lo_inclusive else (df.index > lo)
+        if hi is not None:
+            mask &= (df.index <= hi) if hi_inclusive else (df.index < hi)
+        return df[mask]
+    idx = df.index
+    start = 0 if lo is None else int(idx.searchsorted(lo, side="left" if lo_inclusive else "right"))
+    stop = len(idx) if hi is None else int(idx.searchsorted(hi, side="right" if hi_inclusive else "left"))
+    return df.iloc[start:max(start, stop)]
 
 
 @dataclass
@@ -931,22 +1087,36 @@ class BacktestEngine:
             start_idx = int(np.searchsorted(times_1m_ns, _ts_to_ns(scan_start_time), side="right"))
         else:
             start_idx = int(times_1m.searchsorted(scan_start_time, side="right"))
-        if start_idx >= len(times_1m):
+        n_bars = len(times_1m)
+        if start_idx >= n_bars:
             return None, None
 
-        if pool_type == "BSL":
-            mask = (highs_1m[start_idx:] > pool_price) | (closes_1m[start_idx:] > pool_price)
-            if not mask.any():
-                return None, None
-            first_idx = start_idx + int(np.argmax(mask))
+        # First bar that trades through the pool, scanned forward in growing chunks: most pools are
+        # taken within hours, so masking every remaining bar (quadratic over a multi-year run) is
+        # avoided. Same first index as one full-length mask.
+        is_bsl = pool_type == "BSL"
+        first_idx = -1
+        pos = start_idx
+        chunk = 2048
+        while pos < n_bars:
+            end = min(n_bars, pos + chunk)
+            if is_bsl:
+                mask = (highs_1m[pos:end] > pool_price) | (closes_1m[pos:end] > pool_price)
+            else:
+                mask = (lows_1m[pos:end] < pool_price) | (closes_1m[pos:end] < pool_price)
+            if mask.any():
+                first_idx = pos + int(np.argmax(mask))
+                break
+            pos = end
+            chunk = min(chunk * 4, 1 << 20)
+        if first_idx < 0:
+            return None, None
+
+        if is_bsl:
             if closes_1m[first_idx] > pool_price:
                 return "BREAK", times_1m[first_idx]
             return "SWEEP", times_1m[first_idx]
         else:
-            mask = (lows_1m[start_idx:] < pool_price) | (closes_1m[start_idx:] < pool_price)
-            if not mask.any():
-                return None, None
-            first_idx = start_idx + int(np.argmax(mask))
             if closes_1m[first_idx] < pool_price:
                 return "BREAK", times_1m[first_idx]
             return "SWEEP", times_1m[first_idx]
@@ -1021,6 +1191,12 @@ class BacktestEngine:
 
         dedup_price_tol = 1.50 if symbol == "ES" else 6.00
         is_short_synthetic = len(df_active) < 25
+        # Catalog dedup index: entries that can suppress a later candidate, per pool type, sorted by
+        # (creation ns, catalog position). A match needs creation times within 12h, so only that
+        # window is scanned (in catalog order) instead of the whole catalog for every candidate.
+        dedup_index: Dict[str, List[Tuple[int, int]]] = {}
+        dedup_indexed_upto = 0
+        dedup_window_ns = (12 * 3600 + 60) * 1_000_000_000
 
         if len(df_active) >= 5:
             _t = pytime.perf_counter()
@@ -1354,7 +1530,24 @@ class BacktestEngine:
 
                             is_duplicate = False
                             revived_after_taken = False
-                            for existing in htf_target_catalog:
+                            while dedup_indexed_upto < len(htf_target_catalog):
+                                e_new = htf_target_catalog[dedup_indexed_upto]
+                                if not (
+                                        e_new.get("revived_after_taken", False)
+                                        or e_new.get("not_a_target", False)
+                                        or e_new.get("version_end") is not None
+                                ):
+                                    bisect.insort(
+                                        dedup_index.setdefault(e_new["pool_type"], []),
+                                        (_ts_to_ns(e_new["pool"].creation_time), dedup_indexed_upto),
+                                    )
+                                dedup_indexed_upto += 1
+                            o_cre_ns = _ts_to_ns(orig_creation_ts)
+                            type_idx = dedup_index.get(p.pool_type, [])
+                            w_lo = bisect.bisect_left(type_idx, (o_cre_ns - dedup_window_ns, -1))
+                            w_hi = bisect.bisect_right(type_idx, (o_cre_ns + dedup_window_ns, len(htf_target_catalog)))
+                            window_entries = [htf_target_catalog[seq] for seq in sorted(s for _, s in type_idx[w_lo:w_hi])]
+                            for existing in window_entries:
                                 # Revived target-only pools never suppress later candidates; they exist
                                 # purely as extra TP targets and must not alter the original catalog.
                                 if existing.get("revived_after_taken", False) or existing.get("not_a_target", False) or existing.get("version_end") is not None:
@@ -2029,6 +2222,16 @@ class BacktestEngine:
                     str(sec_item.get("first_touch_type", "")),
                     res_ts.strftime("%H:%M"),
                 ))
+        # Per trading cycle only pools created since the cycle start (18:00 NY) and taken by now
+        # count. A pool is never taken before it forms, so a cycle needs only pools created within
+        # [cycle start, cycle start + 2 days]; they are looked up once per cycle, in catalog order,
+        # instead of looping over every session pool of the run on every bar.
+        sec_major_res_after_cre = all(rec[1] >= rec[0] for rec in sec_major_fast)
+        sec_major_by_cre = sorted((rec[0], k) for k, rec in enumerate(sec_major_fast))
+        sec_major_cre_keys = [c for c, _ in sec_major_by_cre]
+        sec_major_cycle_ns: Optional[int] = None
+        sec_major_cycle: List[Tuple[int, int, str, str, str, float, str, str]] = sec_major_fast
+        sec_major_window_ns = 2 * 24 * 3600 * 1_000_000_000  # > one cycle even across a DST change
 
         sweeps_by_time_ns: Dict[int, List[Tuple[LiquidityPool, str]]] = {}
         include_1m_structural = len(df_primary) < 25
@@ -2074,6 +2277,34 @@ class BacktestEngine:
         sym = self.symbol
         trend_fn = self._latest_trend_at_fast
 
+        # Visible swings are prefixes of the time-sorted swing lists: pass read-only views
+        # instead of copying every swing since the run start on every bar.
+        swings_1m_sorted_ns = (
+            swings_1m_ns if all(a <= b for a, b in zip(swings_1m_ns, swings_1m_ns[1:])) else None
+        )
+        history_sorted = bool(df_primary.index.is_monotonic_increasing)
+
+        # Latest still-unbroken dealing range / Fibonacci range among those created so far.
+        # Equivalent to the backward scan "largest k < hi with break > t": bars advance in time,
+        # so a range that is broken stays broken and can be dropped for good.
+        def _latest_alive_tracker(break_ns: List[int]):
+            state = {"next": 0, "alive": []}
+
+            def latest(hi: int, now_ns: int) -> int:
+                alive = state["alive"]
+                while state["next"] < hi:
+                    alive.append(state["next"])
+                    state["next"] += 1
+                while alive and break_ns[alive[-1]] <= now_ns:
+                    alive.pop()
+                return alive[-1] if alive else -1
+            return latest
+
+        latest_dr_1m = _latest_alive_tracker(dr_1m_break_ns)
+        latest_fib_1m = _latest_alive_tracker(fib_1m_break_ns)
+        latest_dr_5m = _latest_alive_tracker(dr_5m_break_ns)
+        latest_fib_5m = _latest_alive_tracker(fib_5m_break_ns)
+
         t_setup_s = pytime.perf_counter() - t_setup_start
 
         for i in range(start_bar_idx, len(df_primary)):
@@ -2114,7 +2345,7 @@ class BacktestEngine:
                 if not (entry_start <= bt <= entry_end):
                     _tc = pytime.perf_counter()
                     end_sw1 = bisect_right(swings_1m_ns, confirmed_cutoff_1m_ns)
-                    vis_swings_1m = swings_1m[:end_sw1]
+                    vis_swings_1m = _ListPrefix(swings_1m, end_sw1, swings_1m_sorted_ns)
                     idx_1m_st = bisect_right(struct_1m_ns, t_ns)
                     vis_struct_1m = struct_events_1m[max(0, idx_1m_st - 12):idx_1m_st]
                     hi_fvg1 = bisect_right(fvg_1m_creation_ns, t_ns)
@@ -2129,7 +2360,7 @@ class BacktestEngine:
                         low=l,
                         close=c,
                         volume=v,
-                        history_df=df_primary.iloc[: i + 1],
+                        history_df=_HistoryPrefix(df_primary, i + 1),
                         confirmed_swings=vis_swings_1m,
                         recent_fvgs_all=recent_fvgs_1m_all,
                         structure_events_1m=vis_struct_1m,
@@ -2137,6 +2368,7 @@ class BacktestEngine:
                     t_ctx_build_s += pytime.perf_counter() - _tc
 
                     _ts = pytime.perf_counter()
+                    ctx.history_sorted = history_sorted
                     strategy.on_bar(ctx, broker, portfolio)
                     t_strategy_s += pytime.perf_counter() - _ts
 
@@ -2184,17 +2416,15 @@ class BacktestEngine:
 
                 active_dr_1m = None
                 hi_dr1 = bisect_right(dr_1m_creation_ns, confirmed_cutoff_1m_ns)
-                for k in range(hi_dr1 - 1, -1, -1):
-                    if dr_1m_break_ns[k] > t_ns:
-                        active_dr_1m = dealing_ranges_1m[k]
-                        break
+                k_alive = latest_dr_1m(hi_dr1, t_ns)
+                if k_alive >= 0:
+                    active_dr_1m = dealing_ranges_1m[k_alive]
 
                 active_fib_1m = None
                 hi_fib1 = bisect_right(fib_1m_extreme_ns, confirmed_cutoff_1m_ns)
-                for k in range(hi_fib1 - 1, -1, -1):
-                    if fib_1m_break_ns[k] > t_ns:
-                        active_fib_1m = fib_ranges_1m[k]
-                        break
+                k_alive = latest_fib_1m(hi_fib1, t_ns)
+                if k_alive >= 0:
+                    active_fib_1m = fib_ranges_1m[k_alive]
 
                 added_smt = False
                 while smt_ptr < n_smt_sched and smt_schedule[smt_ptr][0] <= t_ns:
@@ -2210,13 +2440,13 @@ class BacktestEngine:
                 vis_smt = [item[2] for item in active_smts]
 
                 end_sw1 = bisect_right(swings_1m_ns, confirmed_cutoff_1m_ns)
-                vis_swings_1m = swings_1m[:end_sw1]
+                vis_swings_1m = _ListPrefix(swings_1m, end_sw1, swings_1m_sorted_ns)
 
                 idx_1m_st = bisect_right(struct_1m_ns, t_ns)
                 vis_struct_1m = struct_events_1m[max(0, idx_1m_st - 12):idx_1m_st]
 
                 end_sw5 = bisect_right(swings_5m_ns, confirmed_cutoff_5m_ns)
-                vis_swings_5m = swings_5m[:end_sw5]
+                vis_swings_5m = _ListPrefix(swings_5m, end_sw5)
 
                 idx_5m_st = bisect_right(struct_5m_ns, t_ns)
                 vis_struct_5m = struct_events_5m[max(0, idx_5m_st - 12):idx_5m_st]
@@ -2232,17 +2462,15 @@ class BacktestEngine:
 
                 active_dr_5m = None
                 hi_dr5 = bisect_right(dr_5m_creation_ns, confirmed_cutoff_5m_ns)
-                for k in range(hi_dr5 - 1, -1, -1):
-                    if dr_5m_break_ns[k] > t_ns:
-                        active_dr_5m = dealing_ranges_5m[k]
-                        break
+                k_alive = latest_dr_5m(hi_dr5, t_ns)
+                if k_alive >= 0:
+                    active_dr_5m = dealing_ranges_5m[k_alive]
 
                 active_fib_5m = None
                 hi_fib5 = bisect_right(fib_5m_extreme_ns, confirmed_cutoff_5m_ns)
-                for k in range(hi_fib5 - 1, -1, -1):
-                    if fib_5m_break_ns[k] > t_ns:
-                        active_fib_5m = fib_ranges_5m[k]
-                        break
+                k_alive = latest_fib_5m(hi_fib5, t_ns)
+                if k_alive >= 0:
+                    active_fib_5m = fib_ranges_5m[k_alive]
 
                 htf_trends: Dict[str, str] = {}
                 for tf_key in ("1min", "5min", "15min", "1h", "4h"):
@@ -2385,7 +2613,12 @@ class BacktestEngine:
                                 (eff_target_type, p_type, p_price, cre_ns)
                             )
 
-                for sec_cre_ns, sec_res_ns, sec_sym, sec_t_type, sec_p_type, sec_price, sec_res_type, sec_res_hm in sec_major_fast:
+                if sec_major_res_after_cre and sec_major_cycle_ns != cycle_start_ns:
+                    c_lo = bisect_left(sec_major_cre_keys, cycle_start_ns)
+                    c_hi = bisect_right(sec_major_cre_keys, cycle_start_ns + sec_major_window_ns)
+                    sec_major_cycle = [sec_major_fast[k] for k in sorted(k for _, k in sec_major_by_cre[c_lo:c_hi])]
+                    sec_major_cycle_ns = cycle_start_ns
+                for sec_cre_ns, sec_res_ns, sec_sym, sec_t_type, sec_p_type, sec_price, sec_res_type, sec_res_hm in sec_major_cycle:
                     if sec_cre_ns < cycle_start_ns:
                         continue
                     if session_start_ns <= sec_res_ns <= t_ns:
@@ -2440,7 +2673,7 @@ class BacktestEngine:
                 low=l,
                 close=c,
                 volume=v,
-                history_df=df_primary.iloc[: i + 1],
+                history_df=_HistoryPrefix(df_primary, i + 1),
                 confirmed_swings=vis_swings_1m,
                 active_fvgs=vis_fvgs_1m,
                 recent_fvgs_all=recent_fvgs_1m_all,
@@ -2469,6 +2702,7 @@ class BacktestEngine:
             bars_full_ctx += 1
 
             _ts = pytime.perf_counter()
+            ctx.history_sorted = history_sorted
             strategy.on_bar(ctx, broker, portfolio)
             t_strategy_s += pytime.perf_counter() - _ts
 

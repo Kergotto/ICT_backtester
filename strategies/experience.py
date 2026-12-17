@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 
 from domain.fvg import FairValueGap
-from engine.event_bus import BarContext
+from engine.event_bus import BarContext, history_rows, swings_since
 from engine.portfolio import Portfolio
 from strategies.news_calendar import (  # noqa: F401  (load_fomc_statement_dates re-exported)
     BLOCKABLE_NEWS_CATEGORIES,
@@ -438,7 +438,7 @@ class ICTExperienceLayer:
 
         if dir_exhaustion == "HIGH" and not is_synthetic_short_df:
             ny_open_ts = ctx.timestamp.replace(hour=9, minute=30, second=0, microsecond=0)
-            rth_df = ctx.history_df[ctx.history_df.index >= ny_open_ts]
+            rth_df = history_rows(ctx, lo=ny_open_ts)
             rth_high = float(rth_df["high"].max()) if not rth_df.empty else price
             rth_low = float(rth_df["low"].min()) if not rth_df.empty else price
             rth_range = rth_high - rth_low
@@ -872,7 +872,7 @@ class ICTExperienceLayer:
             ny_open_ts = ctx.timestamp.replace(hour=9, minute=30, second=0, microsecond=0)
             if direction == "LONG":
                 post_open_highs = [
-                    s for s in ctx.confirmed_swings
+                    s for s in swings_since(ctx.confirmed_swings, ny_open_ts)
                     if s["type"] == "SwingHigh"
                        and ny_open_ts < s["time"] <= (ctx.timestamp - pd.Timedelta(minutes=6))
                        and float(s["price"]) > fill_price
@@ -890,7 +890,7 @@ class ICTExperienceLayer:
                     })
             else:
                 post_open_lows = [
-                    s for s in ctx.confirmed_swings
+                    s for s in swings_since(ctx.confirmed_swings, ny_open_ts)
                     if s["type"] == "SwingLow"
                        and ny_open_ts < s["time"] <= (ctx.timestamp - pd.Timedelta(minutes=6))
                        and float(s["price"]) < fill_price
@@ -1072,17 +1072,13 @@ class ICTExperienceLayer:
             if enable_partials and len(ctx.history_df) >= 25:
                 ny_open_ts = ctx.timestamp.replace(hour=9, minute=30, second=0, microsecond=0)
                 or_cutoff_ts = ctx.timestamp - pd.Timedelta(minutes=5)
-                or_df = ctx.history_df[
-                    (ctx.history_df.index >= ny_open_ts) & (ctx.history_df.index <= or_cutoff_ts)
-                    ]
-                post_open_df = ctx.history_df[
-                    (ctx.history_df.index >= ny_open_ts) & (ctx.history_df.index < ctx.timestamp)
-                    ]
+                or_df = history_rows(ctx, lo=ny_open_ts, hi=or_cutoff_ts)
+                post_open_df = history_rows(ctx, lo=ny_open_ts, hi=ctx.timestamp, hi_inclusive=False)
                 if not or_df.empty:
                     if direction == "SHORT":
                         or_ts = or_df["low"].idxmin()
                         wick_p = float(or_df["low"].min())
-                        bar = ctx.history_df.loc[or_ts] if or_ts in ctx.history_df.index else None
+                        bar = or_df.loc[or_ts] if or_ts in or_df.index else None  # or_df rows are a subset of the history
                         body_p = float(min(bar["open"], bar["close"])) if bar is not None else wick_p
                         after_or_df = post_open_df[post_open_df.index > or_ts]
                         unbroken_or = after_or_df.empty or float(after_or_df["low"].min()) >= wick_p
@@ -1104,7 +1100,7 @@ class ICTExperienceLayer:
                     else:
                         or_ts = or_df["high"].idxmax()
                         wick_p = float(or_df["high"].max())
-                        bar = ctx.history_df.loc[or_ts] if or_ts in ctx.history_df.index else None
+                        bar = or_df.loc[or_ts] if or_ts in or_df.index else None  # or_df rows are a subset of the history
                         body_p = float(max(bar["open"], bar["close"])) if bar is not None else wick_p
                         after_or_df = post_open_df[post_open_df.index > or_ts]
                         unbroken_or = after_or_df.empty or float(after_or_df["high"].max()) <= wick_p
