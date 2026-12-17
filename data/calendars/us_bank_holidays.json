@@ -1,0 +1,313 @@
+{
+ "description": "US bank holidays: weekdays on which the Federal Reserve Banks are closed. The bank-holiday filter blocks new entries on these New York calendar dates.",
+ "rule": "Statutory holiday dates (5 U.S.C. 6103). Federal Reserve weekend rule (K.8): a holiday on Saturday -> Reserve Banks open the preceding Friday (no closed weekday); a holiday on Sunday -> closed the following Monday.",
+ "validated_against": "https://www.federalreserve.gov/aboutthefed/k8.htm (2026-2030 table, last update July 8, 2026): exact match.",
+ "generated_by": "tools/build_calendars.py",
+ "days": [
+  {
+   "date": "2021-01-01",
+   "holiday": "New Year's Day",
+   "nominal_date": "2021-01-01"
+  },
+  {
+   "date": "2021-01-18",
+   "holiday": "Birthday of Martin Luther King, Jr.",
+   "nominal_date": "2021-01-18"
+  },
+  {
+   "date": "2021-02-15",
+   "holiday": "Washington's Birthday",
+   "nominal_date": "2021-02-15"
+  },
+  {
+   "date": "2021-05-31",
+   "holiday": "Memorial Day",
+   "nominal_date": "2021-05-31"
+  },
+  {
+   "date": "2021-07-05",
+   "holiday": "Independence Day",
+   "nominal_date": "2021-07-04"
+  },
+  {
+   "date": "2021-09-06",
+   "holiday": "Labor Day",
+   "nominal_date": "2021-09-06"
+  },
+  {
+   "date": "2021-10-11",
+   "holiday": "Columbus Day",
+   "nominal_date": "2021-10-11"
+  },
+  {
+   "date": "2021-11-11",
+   "holiday": "Veterans Day",
+   "nominal_date": "2021-11-11"
+  },
+  {
+   "date": "2021-11-25",
+   "holiday": "Thanksgiving Day",
+   "nominal_date": "2021-11-25"
+  },
+  {
+   "date": "2022-01-17",
+   "holiday": "Birthday of Martin Luther King, Jr.",
+   "nominal_date": "2022-01-17"
+  },
+  {
+   "date": "2022-02-21",
+   "holiday": "Washington's Birthday",
+   "nominal_date": "2022-02-21"
+  },
+  {
+   "date": "2022-05-30",
+   "holiday": "Memorial Day",
+   "nominal_date": "2022-05-30"
+  },
+  {
+   "date": "2022-06-20",
+   "holiday": "Juneteenth National Independence Day",
+   "nominal_date": "2022-06-19"
+  },
+  {
+   "date": "2022-07-04",
+   "holiday": "Independence Day",
+   "nominal_date": "2022-07-04"
+  },
+  {
+   "date": "2022-09-05",
+   "holiday": "Labor Day",
+   "nominal_date": "2022-09-05"
+  },
+  {
+   "date": "2022-10-10",
+   "holiday": "Columbus Day",
+   "nominal_date": "2022-10-10"
+  },
+  {
+   "date": "2022-11-11",
+   "holiday": "Veterans Day",
+   "nominal_date": "2022-11-11"
+  },
+  {
+   "date": "2022-11-24",
+   "holiday": "Thanksgiving Day",
+   "nominal_date": "2022-11-24"
+  },
+  {
+   "date": "2022-12-26",
+   "holiday": "Christmas Day",
+   "nominal_date": "2022-12-25"
+  },
+  {
+   "date": "2023-01-02",
+   "holiday": "New Year's Day",
+   "nominal_date": "2023-01-01"
+  },
+  {
+   "date": "2023-01-16",
+   "holiday": "Birthday of Martin Luther King, Jr.",
+   "nominal_date": "2023-01-16"
+  },
+  {
+   "date": "2023-02-20",
+   "holiday": "Washington's Birthday",
+   "nominal_date": "2023-02-20"
+  },
+  {
+   "date": "2023-05-29",
+   "holiday": "Memorial Day",
+   "nominal_date": "2023-05-29"
+  },
+  {
+   "date": "2023-06-19",
+   "holiday": "Juneteenth National Independence Day",
+   "nominal_date": "2023-06-19"
+  },
+  {
+   "date": "2023-07-04",
+   "holiday": "Independence Day",
+   "nominal_date": "2023-07-04"
+  },
+  {
+   "date": "2023-09-04",
+   "holiday": "Labor Day",
+   "nominal_date": "2023-09-04"
+  },
+  {
+   "date": "2023-10-09",
+   "holiday": "Columbus Day",
+   "nominal_date": "2023-10-09"
+  },
+  {
+   "date": "2023-11-23",
+   "holiday": "Thanksgiving Day",
+   "nominal_date": "2023-11-23"
+  },
+  {
+   "date": "2023-12-25",
+   "holiday": "Christmas Day",
+   "nominal_date": "2023-12-25"
+  },
+  {
+   "date": "2024-01-01",
+   "holiday": "New Year's Day",
+   "nominal_date": "2024-01-01"
+  },
+  {
+   "date": "2024-01-15",
+   "holiday": "Birthday of Martin Luther King, Jr.",
+   "nominal_date": "2024-01-15"
+  },
+  {
+   "date": "2024-02-19",
+   "holiday": "Washington's Birthday",
+   "nominal_date": "2024-02-19"
+  },
+  {
+   "date": "2024-05-27",
+   "holiday": "Memorial Day",
+   "nominal_date": "2024-05-27"
+  },
+  {
+   "date": "2024-06-19",
+   "holiday": "Juneteenth National Independence Day",
+   "nominal_date": "2024-06-19"
+  },
+  {
+   "date": "2024-07-04",
+   "holiday": "Independence Day",
+   "nominal_date": "2024-07-04"
+  },
+  {
+   "date": "2024-09-02",
+   "holiday": "Labor Day",
+   "nominal_date": "2024-09-02"
+  },
+  {
+   "date": "2024-10-14",
+   "holiday": "Columbus Day",
+   "nominal_date": "2024-10-14"
+  },
+  {
+   "date": "2024-11-11",
+   "holiday": "Veterans Day",
+   "nominal_date": "2024-11-11"
+  },
+  {
+   "date": "2024-11-28",
+   "holiday": "Thanksgiving Day",
+   "nominal_date": "2024-11-28"
+  },
+  {
+   "date": "2024-12-25",
+   "holiday": "Christmas Day",
+   "nominal_date": "2024-12-25"
+  },
+  {
+   "date": "2025-01-01",
+   "holiday": "New Year's Day",
+   "nominal_date": "2025-01-01"
+  },
+  {
+   "date": "2025-01-20",
+   "holiday": "Birthday of Martin Luther King, Jr.",
+   "nominal_date": "2025-01-20"
+  },
+  {
+   "date": "2025-02-17",
+   "holiday": "Washington's Birthday",
+   "nominal_date": "2025-02-17"
+  },
+  {
+   "date": "2025-05-26",
+   "holiday": "Memorial Day",
+   "nominal_date": "2025-05-26"
+  },
+  {
+   "date": "2025-06-19",
+   "holiday": "Juneteenth National Independence Day",
+   "nominal_date": "2025-06-19"
+  },
+  {
+   "date": "2025-07-04",
+   "holiday": "Independence Day",
+   "nominal_date": "2025-07-04"
+  },
+  {
+   "date": "2025-09-01",
+   "holiday": "Labor Day",
+   "nominal_date": "2025-09-01"
+  },
+  {
+   "date": "2025-10-13",
+   "holiday": "Columbus Day",
+   "nominal_date": "2025-10-13"
+  },
+  {
+   "date": "2025-11-11",
+   "holiday": "Veterans Day",
+   "nominal_date": "2025-11-11"
+  },
+  {
+   "date": "2025-11-27",
+   "holiday": "Thanksgiving Day",
+   "nominal_date": "2025-11-27"
+  },
+  {
+   "date": "2025-12-25",
+   "holiday": "Christmas Day",
+   "nominal_date": "2025-12-25"
+  },
+  {
+   "date": "2026-01-01",
+   "holiday": "New Year's Day",
+   "nominal_date": "2026-01-01"
+  },
+  {
+   "date": "2026-01-19",
+   "holiday": "Birthday of Martin Luther King, Jr.",
+   "nominal_date": "2026-01-19"
+  },
+  {
+   "date": "2026-02-16",
+   "holiday": "Washington's Birthday",
+   "nominal_date": "2026-02-16"
+  },
+  {
+   "date": "2026-05-25",
+   "holiday": "Memorial Day",
+   "nominal_date": "2026-05-25"
+  },
+  {
+   "date": "2026-06-19",
+   "holiday": "Juneteenth National Independence Day",
+   "nominal_date": "2026-06-19"
+  },
+  {
+   "date": "2026-09-07",
+   "holiday": "Labor Day",
+   "nominal_date": "2026-09-07"
+  },
+  {
+   "date": "2026-10-12",
+   "holiday": "Columbus Day",
+   "nominal_date": "2026-10-12"
+  },
+  {
+   "date": "2026-11-11",
+   "holiday": "Veterans Day",
+   "nominal_date": "2026-11-11"
+  },
+  {
+   "date": "2026-11-26",
+   "holiday": "Thanksgiving Day",
+   "nominal_date": "2026-11-26"
+  },
+  {
+   "date": "2026-12-25",
+   "holiday": "Christmas Day",
+   "nominal_date": "2026-12-25"
+  }
+ ]
+}

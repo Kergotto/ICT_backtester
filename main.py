@@ -1,6 +1,7 @@
 # Copyright (C) 2026 Kyrylo Homberh
 # SPDX-License-Identifier: AGPL-3.0-only
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Dict, Optional, Tuple, List, Any
 import numpy as np
@@ -11,6 +12,7 @@ from engine.event_bus import BacktestEngine, BacktestResult
 from strategies.base import BuyAndHoldStrategy, RandomEntryStrategy
 from strategies.experience import ExperienceConfig, ICTExperienceLayer
 from strategies.ict_multi_tf import ICTMultiTimeframeStrategy
+from strategies.news_calendar import print_news_effect_report
 
 # ==============================================================================
 # 📅 BACKTEST DATE RANGE & ABLATION CONFIGURATION
@@ -24,6 +26,16 @@ BACKTEST_END_DATE: Optional[str] = "2026-10-27 17:00:00"
 #   2. Layer 1 + 2:    Strategy + Experience + Fixed SL (Experience ON, Partials ON, Trailing OFF)
 #   3. Layer 1 + 2 + 3: Full System (Golden Baseline: Experience ON, Partials ON, Trailing ON)
 RUN_ABLATION_COMPARISON: bool = True
+
+# Calendar stand-asides (whole day, no new entries), see strategies/news_calendar.py.
+# Apply to the Experience-layer variants; the Pure Layer 1 variant stays unfiltered.
+ENABLE_FOMC_DAY_FILTER: bool = True      # FOMC statement days (federalreserve.gov)
+ENABLE_BANK_HOLIDAY_FILTER: bool = True  # Federal Reserve bank holidays
+# USD high-impact news categories to stand aside on (all tracked, none blocked by default).
+# Choose from news_calendar.BLOCKABLE_NEWS_CATEGORIES, e.g. ("CPI", "NFP").
+BLOCKED_NEWS_CATEGORIES: Tuple[str, ...] = ()
+# Print the tracking-only table of trades grouped by the news on their day.
+PRINT_NEWS_TRACKING: bool = True
 
 # Audit log filter mode: "FOCUS" (9 focus dates), "NON_FOCUS" (Phase 2 false-positive review), or "ALL"
 AUDIT_MODE: str = "NON_FOCUS"
@@ -250,6 +262,15 @@ def _print_tradingview_audit_log(
     print("#" * 105 + "\n")
 
 
+def _full_experience_config() -> ExperienceConfig:
+    return replace(
+        ExperienceConfig.full(),
+        enable_fomc_day_filter=ENABLE_FOMC_DAY_FILTER,
+        enable_bank_holiday_filter=ENABLE_BANK_HOLIDAY_FILTER,
+        blocked_news_categories=tuple(BLOCKED_NEWS_CATEGORIES),
+    )
+
+
 def run_backtest_suite(es_path: Path, nq_path: Path) -> None:
     print("1. Loading 1-minute historical data (ES & NQ)...")
     if USE_DATABENTO_5Y:
@@ -388,7 +409,7 @@ def run_backtest_suite(es_path: Path, nq_path: Path) -> None:
                 require_killzone=True,
                 max_trades_per_day=1,
                 shared_daily_trade_dates=shared,
-                experience_config=ExperienceConfig.full(),
+                experience_config=_full_experience_config(),
             ),
         )
         es_results.append(r_es_ef)
@@ -412,7 +433,7 @@ def run_backtest_suite(es_path: Path, nq_path: Path) -> None:
             require_killzone=True,
             max_trades_per_day=1,
             shared_daily_trade_dates=shared,
-            experience_config=ExperienceConfig.full(),
+            experience_config=_full_experience_config(),
         ),
     )
     es_results.append(r_es_b)
@@ -436,7 +457,7 @@ def run_backtest_suite(es_path: Path, nq_path: Path) -> None:
             require_killzone=True,
             max_trades_per_day=1,
             shared_daily_trade_dates=shared,
-            experience_config=ExperienceConfig.full(),
+            experience_config=_full_experience_config(),
         ),
     )
     es_results.append(r_es_a)
@@ -471,6 +492,9 @@ def run_backtest_suite(es_path: Path, nq_path: Path) -> None:
             f"{r.sharpe_ratio:>6.2f} | {r.max_drawdown_pct:>7.2f}% | {r.avg_r_multiple:>+5.2f}R"
         )
     print("=" * 114)
+
+    if PRINT_NEWS_TRACKING:
+        print_news_effect_report([r for r in all_results if r.strategy_name.startswith("ICT_")])
 
 
 def main() -> None:

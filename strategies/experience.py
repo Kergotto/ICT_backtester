@@ -8,6 +8,12 @@ import pandas as pd
 from domain.fvg import FairValueGap
 from engine.event_bus import BarContext
 from engine.portfolio import Portfolio
+from strategies.news_calendar import (  # noqa: F401  (load_fomc_statement_dates re-exported)
+    BLOCKABLE_NEWS_CATEGORIES,
+    load_bank_holidays,
+    load_fomc_statement_dates,
+    news_on,
+)
 
 
 GRADE_RANK: Dict[str, int] = {
@@ -16,7 +22,6 @@ GRADE_RANK: Dict[str, int] = {
     "A/A+": 3,
     "A+": 4,
 }
-
 
 @dataclass
 class ExperienceConfig:
@@ -48,6 +53,13 @@ class ExperienceConfig:
     enable_tp1_distance_filter: bool = True
     # SMT reversals need an SMT on session / >= 5m liquidity or the NY session high/low.
     enable_significant_smt_filter: bool = True
+    # Calendar stand-asides (strategies/news_calendar.py), decided before any result was seen.
+    # Whole day, no new entries. FOMC statement days and US bank holidays are ON by default.
+    enable_fomc_day_filter: bool = True
+    enable_bank_holiday_filter: bool = True
+    # Other USD high-impact news: one switch per category (news_calendar.BLOCKABLE_NEWS_CATEGORIES),
+    # all OFF by default; they are tracked (tagged) so their effect can be measured, not blocked.
+    blocked_news_categories: Tuple[str, ...] = ()
 
     @classmethod
     def full(cls) -> "ExperienceConfig":
@@ -70,6 +82,9 @@ class ExperienceConfig:
             enable_two_sided_session_filter=False,
             enable_tp1_distance_filter=False,
             enable_significant_smt_filter=False,
+            enable_fomc_day_filter=False,
+            enable_bank_holiday_filter=False,
+            blocked_news_categories=(),
         )
 
 
@@ -684,6 +699,58 @@ class ICTExperienceLayer:
             f"(>= {self.MAX_TP1_RR:.2f}R); no nearby liquidity pays the trade before FullTP at "
             f"{float(target_info['rr']):.2f}R."
         )
+
+    def check_fomc_day(self, trade_date: Any) -> Optional[str]:
+        """Stand aside for the whole New York session on a scheduled FOMC statement day.
+
+        Decided in advance as a risk rule, not fitted to results: around scheduled macro
+        announcements, volatility, spreads and slippage rise and price can jump on the release,
+        so the fixed-risk execution model (1-tick slippage, structural SL) is least realistic.
+        The 14:00 ET statement comes after the 09:40-10:30 entry window, but a trade opened in
+        the morning can still be open at the release, and pre-announcement positioning shapes
+        the morning session. Runs last, so it only replaces an otherwise valid trade.
+        """
+        if not self.config.enable_fomc_day_filter:
+            return None
+        day = pd.Timestamp(trade_date).strftime("%Y-%m-%d")
+        release = load_fomc_statement_dates().get(day)
+        if release is None:
+            return None
+        return f"FOMC day: scheduled policy statement at {release} ET; no new entries on statement days."
+
+    def check_bank_holiday(self, trade_date: Any) -> Optional[str]:
+        """Stand aside on US bank holidays (Federal Reserve Banks closed).
+
+        Decided in advance as a liquidity rule: with banks and the bond market closed, index
+        futures trade on thinner participation, so fills and structure are less representative
+        of a normal session.
+        """
+        if not self.config.enable_bank_holiday_filter:
+            return None
+        name = load_bank_holidays().get(pd.Timestamp(trade_date).strftime("%Y-%m-%d"))
+        if name is None:
+            return None
+        return f"Bank holiday: {name} (Federal Reserve Banks closed); no new entries on bank holidays."
+
+    def check_news_day(self, trade_date: Any) -> Optional[str]:
+        """Stand aside on days with a switched-on high-impact news category (all off by default)."""
+        blocked = self.config.blocked_news_categories
+        if not blocked:
+            return None
+        unknown = set(blocked) - set(BLOCKABLE_NEWS_CATEGORIES)
+        if unknown:
+            raise ValueError(f"Not a blockable news category: {sorted(unknown)}; use {BLOCKABLE_NEWS_CATEGORIES}")
+        for ev in news_on(trade_date):
+            if ev.category in blocked:
+                return (
+                    f"News day: {ev.category} ({ev.title} at {ev.hm} ET); "
+                    f"this news type is switched off for trading."
+                )
+        return None
+
+    def check_calendar_day(self, trade_date: Any) -> Optional[str]:
+        """All calendar stand-asides in fixed order: FOMC, bank holiday, switched-on news."""
+        return self.check_fomc_day(trade_date) or self.check_bank_holiday(trade_date) or self.check_news_day(trade_date)
 
     NO_RETRACE_TYPES = ("1M_COUNTER_BOS_ONLY",)
 

@@ -1081,6 +1081,16 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
                 )
                 continue
 
+            # Calendar stand-aside, checked last: it only replaces an otherwise valid trade.
+            calendar_msg = self.experience.check_calendar_day(trade_date)
+            if calendar_msg is not None:
+                self._log_diagnostic(
+                    date_str,
+                    f"[{t_hm}] {direction} @ {fill_price:.2f} ({trigger_desc}, {retrace_type}, SL={sl_price:.2f} "
+                    f"[{sl_anchor_str}], Target={target_info['target_type']}, Grade {grade}) -> Rejected: {calendar_msg}",
+                )
+                continue
+
             tp_price = target_info["price"]
             partial_targets_list = target_info.get("partial_targets", [])
             contracts, display_qty_str, total_int_lots, unit_sym = self._calculate_contracts(
