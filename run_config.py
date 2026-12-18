@@ -46,7 +46,7 @@ _EXPERIENCE_SWITCHES = _EXPERIENCE_FIELDS - set(_CALENDAR_TO_EXPERIENCE.values()
 # (stop_loss_points from [symbols], shared_daily_trade_dates by the cross-index runner).
 _STRATEGY_WIRED = {"self", "stop_loss_points", "shared_daily_trade_dates", "experience_config", "trailing_stop_manager"}
 _STRATEGY_KEYS = set(inspect.signature(ICTMultiTimeframeStrategy.__init__).parameters) - _STRATEGY_WIRED
-_VARIANT_OWN_KEYS = {"name", "experience", "experience_overrides"}
+_VARIANT_OWN_KEYS = {"name", "description", "experience", "experience_overrides"}
 
 _ENGINE_KEYS = {"initial_capital", "commission_per_contract", "slippage_ticks", "swing_confirmation_bars"}
 _SYMBOL_KEYS = {"default_sl_points", "bad_tick_range"}
@@ -57,7 +57,7 @@ _BUY_HOLD_KEYS = {"quantity"}
 _RANDOM_KEYS = {"tp_multiple", "entry_probability", "quantity", "seed"}
 
 # Variants main.py and the golden snapshot expect, in run order.
-VARIANT_KEYS = ("pure", "exp_fixed_sl", "allow_grade_b", "grade_a_only")
+VARIANT_KEYS = ("pure", "exp_fixed_sl", "exp_single_tp", "allow_grade_b", "grade_a_only")
 
 
 class ConfigError(ValueError):
@@ -77,6 +77,7 @@ class Variant:
     experience: str
     strategy_overrides: Mapping[str, Any]
     experience_overrides: Mapping[str, Any]
+    description: str = ""
 
 
 @dataclass(frozen=True)
@@ -150,6 +151,10 @@ def _check_calendar(table: Mapping[str, Any], where: str) -> Dict[str, Any]:
 
 def _check_strategy(table: Mapping[str, Any], where: str) -> None:
     _check_keys(table, _STRATEGY_KEYS, where)
+    if "single_tp_min_rr" in table:
+        v = table["single_tp_min_rr"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+            raise ConfigError(f"[{where}] single_tp_min_rr must be a positive number of R")
     for k in ("entry_start_time", "entry_end_time"):
         if k in table and not isinstance(table[k], time):
             raise ConfigError(f"[{where}] {k} must be a TOML time such as 09:40:00 (no quotes)")
@@ -219,7 +224,9 @@ def load_config(path: Optional[Path | str] = None) -> RunConfig:
         exp_over.update(_check_calendar(cal_over, f"{where}.experience_overrides"))
         strat_over = {k: v for k, v in tbl.items() if k not in _VARIANT_OWN_KEYS}
         _check_strategy(strat_over, where)
-        variants[key] = Variant(key, str(tbl["name"]), base, strat_over, exp_over)
+        variants[key] = Variant(
+            key, str(tbl["name"]), base, strat_over, exp_over, str(tbl.get("description", ""))
+        )
 
     baselines = _table(data, "baselines")
     _check_keys(baselines, {"buy_and_hold", "random_entry"}, "baselines", required=True)

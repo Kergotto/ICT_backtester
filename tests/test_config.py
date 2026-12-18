@@ -49,6 +49,7 @@ def test_default_config_matches_the_golden_baseline_settings():
     assert cfg.symbols["NQ"].default_sl_points == 42.0 and cfg.symbols["NQ"].bad_tick_range == 150.0
 
     expected_grades = {"pure": ("B", False, False), "exp_fixed_sl": ("A", True, False),
+                       "exp_single_tp": ("A", True, False),
                        "allow_grade_b": ("B", True, True), "grade_a_only": ("A", True, True)}
     for key in VARIANT_KEYS:
         for sym, sl in (("ES", 5.5), ("NQ", 42.0)):
@@ -60,14 +61,36 @@ def test_default_config_matches_the_golden_baseline_settings():
             assert (s.partial_cut_pct, s.risk_per_trade_pct, s.use_dynamic_sizing) == (0.30, 0.01, True)
             assert (s.sl_mode, s.require_killzone, s.max_trades_per_day) == ("tight_1m", True, 1)
             assert (s.entry_start_time, s.entry_end_time) == (time(9, 40), time(10, 30))
+            assert s.single_tp_min_rr == (1.1 if key == "exp_single_tp" else None)
 
     assert build_strategy(cfg, "pure", "ES").experience_config == ExperienceConfig.pure_strategy()
-    for key in ("exp_fixed_sl", "allow_grade_b", "grade_a_only"):
+    for key in ("exp_fixed_sl", "exp_single_tp", "allow_grade_b", "grade_a_only"):
         assert build_strategy(cfg, key, "NQ").experience_config == ExperienceConfig.full()
 
     names = [cfg.variants[k].name for k in VARIANT_KEYS]
     assert names == ["ICT_PureStrategy (Fixed SL)", "ICT_Strategy+Exp (Fixed SL)",
+                     "ICT_Strategy+Exp (Single TP1)",
                      "ICT_Strategy (Allow Grade B)", "ICT_Strategy (Grade A/A+ Only)"]
+
+
+def test_single_tp_min_rr_must_be_positive(tmp_path):
+    for bad in ("0", "-1.1", "true", '"1.1"'):
+        text = DEFAULT_TEXT.replace("single_tp_min_rr = 1.1", f"single_tp_min_rr = {bad}")
+        with pytest.raises(ConfigError, match="single_tp_min_rr"):
+            load_config(_write(tmp_path, text))
+
+
+def test_variant_legend_names_every_row_with_real_values():
+    import main
+
+    cfg = load_config()
+    names = ["BuyAndHoldBaseline", "RandomEntryBaseline"] + [cfg.variants[k].name for k in VARIANT_KEYS]
+    legend = dict(main.variant_legend(cfg, names + names))  # duplicates (ES + NQ rows) listed once
+    assert len(main.variant_legend(cfg, names + names)) == len(names)
+    assert "5% chance per bar, seed 42" in legend["RandomEntryBaseline"]
+    assert "between 1.65R and 3.85R" in legend["ICT_PureStrategy (Fixed SL)"]
+    assert "under 1.1R" in legend["ICT_Strategy+Exp (Single TP1)"]
+    assert all("{" not in d and d != "(no description)" for d in legend.values())
 
 
 def test_baselines_and_engine_from_config():

@@ -60,6 +60,7 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
         require_killzone: bool = True,
         front_run_ticks: int = 0,
         max_trades_per_day: int = 1,
+        single_tp_min_rr: Optional[float] = None,
         shared_daily_trade_dates: Optional[Dict[Any, Any]] = None,
         experience_config: Optional[ExperienceConfig] = None,
         trailing_stop_manager: Any = _UNSET_TRAILING_MANAGER,
@@ -84,6 +85,11 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
         self.require_killzone = bool(require_killzone)
         self.front_run_ticks = int(front_run_ticks)
         self.max_trades_per_day = int(max_trades_per_day)
+        # Single-TP exit (None = off): trade the plan's first target (TP1, or the only target)
+        # as one fixed TP, and skip the trade when that target is closer than this many R.
+        self.single_tp_min_rr: Optional[float] = (
+            None if single_tp_min_rr is None else float(single_tp_min_rr)
+        )
         self.shared_daily_trade_dates = shared_daily_trade_dates
 
         # Layer 2: Discretionary Experience Layer
@@ -302,6 +308,37 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
         else:
             sub = sub[sub.index < ctx.timestamp][["open", "high", "low", "close"]]
         return find_fvg_continuation_break(fvg, sub)
+
+    def _single_tp_target(
+        self, target_info: Dict[str, Any]
+    ) -> Tuple[Optional[Dict[str, Any]], str]:
+        """Collapse a plan to one fixed TP at its first target.
+
+        The first target is the nearest partial (TP1); a plan without partials has only its
+        full target, which is then the first target. Returns (None, reason) when that target
+        is closer than ``single_tp_min_rr``: the trade is skipped, never moved to a farther level.
+        """
+        partials = target_info.get("partial_targets") or []
+        if partials:
+            first = min(partials, key=lambda p: float(p["rr"]))
+            source = "TP1"
+        else:
+            first = target_info
+            source = "only target"
+        first_rr = float(first["rr"])
+        min_rr = float(self.single_tp_min_rr or 0.0)
+        if first_rr < min_rr:
+            return None, (
+                f"Single TP: first target ({source}) {first['target_type']} sits at {first_rr:.2f}R "
+                f"(< {min_rr:.2f}R minimum)."
+            )
+        single = dict(target_info)
+        single["price"] = float(first["price"])
+        single["rr"] = first_rr
+        single["target_type"] = first["target_type"]
+        single["partial_targets"] = []
+        single["single_tp_source"] = source
+        return single, ""
 
     def _evaluate_retracement_and_trigger(
             self,
@@ -1089,6 +1126,22 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
                     f"[{sl_anchor_str}], Target={target_info['target_type']}, Grade {grade}) -> Rejected: {calendar_msg}",
                 )
                 continue
+
+            # Single-TP exit, checked after every filter so earlier rejection wording is untouched.
+            if self.single_tp_min_rr is not None:
+                single_tp, single_tp_msg = self._single_tp_target(target_info)
+                if single_tp is None:
+                    self._log_diagnostic(
+                        date_str,
+                        f"[{t_hm}] {direction} @ {fill_price:.2f} ({trigger_desc}, {retrace_type}, SL={sl_price:.2f} "
+                        f"[{sl_anchor_str}], Target={target_info['target_type']}, Grade {grade}) -> Rejected: {single_tp_msg}",
+                    )
+                    continue
+                target_info = single_tp
+                setup_metadata["target_type"] = single_tp["target_type"]
+                setup_metadata["planned_rr"] = round(single_tp["rr"], 2)
+                setup_metadata["partial_targets"] = []
+                setup_metadata["single_tp_source"] = single_tp["single_tp_source"]
 
             tp_price = target_info["price"]
             partial_targets_list = target_info.get("partial_targets", [])

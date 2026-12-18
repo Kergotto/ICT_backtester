@@ -96,8 +96,11 @@ entry_end_time = 10:30:00
 # experience = "full": the [experience] and [calendar] switches above.
 # experience = "pure": every Layer 2 rule off (Layer 1 measured alone).
 # An optional [variants.<key>.experience_overrides] table changes single switches for one variant.
+# description: one line printed in the legend under the results table; {key} is replaced by the
+# variant's effective [strategy] value (e.g. {min_rr}).
 [variants.pure]
 name = "ICT_PureStrategy (Fixed SL)"
+description = "Layer 1 only, min grade B. Fixed SL, one TP: best HTF target between {min_rr}R and {max_rr}R. No partials, no trailing."
 experience = "pure"
 min_grade = "B"
 enable_partials = false
@@ -105,13 +108,24 @@ enable_trailing_sl = false
 
 [variants.exp_fixed_sl]
 name = "ICT_Strategy+Exp (Fixed SL)"
+description = "Layers 1+2, min grade A. Fixed SL (never moves), partials TP1/TP2/FullTP 30/30/40, no trailing."
 experience = "full"
 min_grade = "A"
 enable_partials = true
 enable_trailing_sl = false
 
+[variants.exp_single_tp]
+name = "ICT_Strategy+Exp (Single TP1)"
+description = "Layers 1+2, min grade A. Same entry rules as Exp (Fixed SL); fixed SL, one TP at the first target (TP1, or the only target); skipped if that target is under {single_tp_min_rr}R."
+experience = "full"
+min_grade = "A"
+enable_partials = true                  # keeps the partial plan so its TP1 is known
+enable_trailing_sl = false
+single_tp_min_rr = 1.1                  # added 2026-12-18 by the user's decision, before the 5-year run
+
 [variants.allow_grade_b]
 name = "ICT_Strategy (Allow Grade B)"
+description = "Layers 1+2+3, min grade B. Partials TP1/TP2/FullTP + structural trailing SL."
 experience = "full"
 min_grade = "B"
 enable_partials = true
@@ -119,6 +133,7 @@ enable_trailing_sl = true
 
 [variants.grade_a_only]
 name = "ICT_Strategy (Grade A/A+ Only)"
+description = "Layers 1+2+3, min grade A. Partials TP1/TP2/FullTP + structural trailing SL."
 experience = "full"
 min_grade = "A"
 enable_partials = true

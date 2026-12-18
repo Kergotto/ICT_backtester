@@ -99,6 +99,62 @@ def generate_synthetic_pair_data(
     return df_es, df_nq
 
 
+class _KeepMissing(dict):
+    def __missing__(self, key: str) -> str:
+        return "{" + key + "}"
+
+
+def variant_legend(cfg: RunConfig, names: List[str]) -> List[Tuple[str, str]]:
+    """(row name, one-line description) for each distinct row name, in table order."""
+    rnd = cfg.random_entry
+    known: Dict[str, str] = {
+        "BuyAndHoldBaseline": (
+            f"Buys {cfg.buy_and_hold['quantity']} contract on the first bar and holds it to the end."
+        ),
+        "RandomEntryBaseline": (
+            f"Random entries ({float(rnd['entry_probability']):.0%} chance per bar, seed {rnd['seed']}), "
+            f"SL = the symbol's default SL, TP = {rnd['tp_multiple']} x SL."
+        ),
+    }
+    for v in cfg.variants.values():
+        settings = _KeepMissing({**cfg.strategy, **v.strategy_overrides})
+        known[v.name] = v.description.format_map(settings) if v.description else "(no description)"
+    legend: List[Tuple[str, str]] = []
+    for name in names:
+        if name in known and all(name != n for n, _ in legend):
+            legend.append((name, known[name]))
+    return legend
+
+
+def _print_results_table(symbol: str, results: List[BacktestResult]) -> None:
+    """One results table per symbol, so the ES and NQ rows never run together."""
+    print("=" * 114)
+    print(f"{symbol} RESULTS")
+    print("-" * 114)
+    print(
+        f"{'STRATEGY NAME':<34} | {'SYM':<3} | {'TRADES':>6} | {'W/BE/L':>7} | {'WIN %':>6} | "
+        f"{'NET PnL ($)':>12} | {'PF':>5} | {'SHARPE':>6} | {'MAX DD %':>8} | {'AVG R':>6}"
+    )
+    print("-" * 114)
+    for r in results:
+        pf_str = f"{r.profit_factor:.2f}" if r.profit_factor != float("inf") else "INF"
+        w_be_l = f"{r.win_count}/{r.be_count}/{r.loss_count}"
+        print(
+            f"{r.strategy_name:<34} | {r.symbol:<3} | {r.total_trades:>6} | {w_be_l:>7} | "
+            f"{r.win_rate:>5.1f}% | {r.net_profit:>+12.2f} | {pf_str:>5} | "
+            f"{r.sharpe_ratio:>6.2f} | {r.max_drawdown_pct:>7.2f}% | {r.avg_r_multiple:>+5.2f}R"
+        )
+    print("=" * 114)
+    print()
+
+
+def _print_variant_legend(cfg: RunConfig, names: List[str]) -> None:
+    print("WHAT EACH ROW IS:")
+    for name, desc in variant_legend(cfg, names):
+        print(f"  {name:<34} {desc}")
+    print("=" * 114)
+
+
 def _print_tradingview_audit_log(
     result: BacktestResult,
     strategy_obj: ICTMultiTimeframeStrategy,
@@ -321,6 +377,10 @@ def run_backtest_suite(es_path: Path, nq_path: Path) -> None:
         es_results.append(r_es_ef)
         nq_results.append(r_nq_ef)
 
+        r_es_st, _, r_nq_st, _ = _run_cross_index_pair("exp_single_tp")
+        es_results.append(r_es_st)
+        nq_results.append(r_nq_st)
+
     r_es_b, _, r_nq_b, _ = _run_cross_index_pair("allow_grade_b")
     es_results.append(r_es_b)
     nq_results.append(r_nq_b)
@@ -343,21 +403,9 @@ def run_backtest_suite(es_path: Path, nq_path: Path) -> None:
 
     all_results: List[BacktestResult] = es_results + nq_results
 
-    print("=" * 114)
-    print(
-        f"{'STRATEGY NAME':<34} | {'SYM':<3} | {'TRADES':>6} | {'W/BE/L':>7} | {'WIN %':>6} | "
-        f"{'NET PnL ($)':>12} | {'PF':>5} | {'SHARPE':>6} | {'MAX DD %':>8} | {'AVG R':>6}"
-    )
-    print("-" * 114)
-    for r in all_results:
-        pf_str = f"{r.profit_factor:.2f}" if r.profit_factor != float("inf") else "INF"
-        w_be_l = f"{r.win_count}/{r.be_count}/{r.loss_count}"
-        print(
-            f"{r.strategy_name:<34} | {r.symbol:<3} | {r.total_trades:>6} | {w_be_l:>7} | "
-            f"{r.win_rate:>5.1f}% | {r.net_profit:>+12.2f} | {pf_str:>5} | "
-            f"{r.sharpe_ratio:>6.2f} | {r.max_drawdown_pct:>7.2f}% | {r.avg_r_multiple:>+5.2f}R"
-        )
-    print("=" * 114)
+    for sym, results in (("ES", es_results), ("NQ", nq_results)):
+        _print_results_table(sym, results)
+    _print_variant_legend(CONFIG, [r.strategy_name for r in all_results])
 
     if PRINT_NEWS_TRACKING:
         print_news_effect_report([r for r in all_results if r.strategy_name.startswith("ICT_")])
