@@ -216,7 +216,59 @@ def load_trades(include_calibration: bool = False) -> List[Dict[str, Any]]:
     return rows
 
 
+def stop_was_moved(t: Dict[str, Any]) -> bool:
+    """True when the stop really moved (trailed / to breakeven); `stop_loss` is the initial stop."""
+    return abs(t["final_stop_loss"] - t["stop_loss"]) > 1e-9
+
+
+def outcome(t: Dict[str, Any]) -> str:
+    """W / BE / L for the summary table.
+
+    The engine labels a stop-out BE_TRAILED_SL when the stop moved OR when partials made the
+    trade net positive. With a fixed stop the second case is a partial profit followed by the
+    rest stopped at the ORIGINAL stop, which is a win, not a breakeven. Here BE means only that
+    the stop was really moved; every other trade is W or L by its net PnL. Display only: the
+    engine label and every number in the table are unchanged.
+    """
+    if t["exit_reason"] == "BE_TRAILED_SL" and stop_was_moved(t):
+        return "BE"
+    return "W" if t["net_pnl"] > 0 else "L"
+
+
+def table_metrics(rows: List[Dict[str, Any]], capital: float, days: Any) -> Dict[str, float]:
+    """main.py's columns, computed from closed trades (no intrabar equity is saved)."""
+    import numpy as np
+    import pandas as pd
+
+    n = len(rows)
+    oc = [outcome(t) for t in rows]
+    pnl = [t["net_pnl"] for t in rows]
+    rs = [t["r_multiple"] for t in rows]
+    gain = sum(p for p in pnl if p > 0)
+    loss = -sum(p for p in pnl if p <= 0)
+    ordered = sorted(rows, key=lambda t: t["exit_time"])
+    eq = capital + np.cumsum([t["net_pnl"] for t in ordered])
+    peak = np.maximum.accumulate(np.concatenate([[capital], eq]))[1:]
+    dd = peak - eq
+    i = int(np.argmax(dd / peak))
+    daily = pd.Series(0.0, index=days)
+    for t in rows:
+        d = pd.Timestamp(t["exit_time"]).normalize().tz_localize(None)
+        if d in daily.index:
+            daily[d] += t["net_pnl"]
+    ret = daily / capital
+    sharpe = float(ret.mean() / ret.std() * np.sqrt(252)) if ret.std() > 0 else 0.0
+    return {
+        "n": n, "w": oc.count("W"), "be": oc.count("BE"), "l": oc.count("L"),
+        "pnl": sum(pnl), "pf": gain / loss if loss > 0 else float("inf"), "sharpe": sharpe,
+        "dd_pct": float(dd[i] / peak[i] * 100), "dd_usd": float(dd.max()),
+        "avg_r": sum(rs) / n, "tot_r": sum(rs),
+    }
+
+
 def summary() -> None:
+    import pandas as pd
+
     from run_config import VARIANT_KEYS, load_config
 
     cfg = load_config(str(CONFIG_PATH))
@@ -227,26 +279,43 @@ def summary() -> None:
         print(f"   {s}: {p['seconds']} s, peak {p['peak_memory_mb']} MB, rules match {p['freeze_tag']}: {p['rules_match_freeze']}")
     trades = load_trades()
     eod = [t for t in trades if t["exit_reason"] == "END_OF_DATA"]
-    print(f"Out-of-sample trades (calibration month Sep 29 - Oct 30 2026 excluded): {len(trades)}; END_OF_DATA exits: {len(eod)}")
-    print("=" * 104)
-    print(f"{'STRATEGY NAME':<34} | {'SYM':<5} | {'TRADES':>6} | {'W/BE/L':>11} | {'AVG R':>6} | {'TOTAL R':>8} | {'PF (R)':>6} | {'NET PnL ($)':>12}")
-    print("-" * 104)
-    for key in VARIANT_KEYS:
-        for sym in ("ES", "NQ", "ES+NQ"):
+    print(f"Out-of-sample trades {CHUNKS[0][0]} -> {CHUNKS[-1][1]} (calibration month {CALIBRATION[0]} - {CALIBRATION[1]} "
+          f"excluded): {len(trades)}; END_OF_DATA exits: {len(eod)}")
+    print()
+    days = pd.bdate_range(CHUNKS[0][0], CHUNKS[-1][1], inclusive="left")
+    days = days[(days < pd.Timestamp(CALIBRATION[0])) | (days > pd.Timestamp(CALIBRATION[1]))]
+    capital = float(cfg.engine["initial_capital"])
+    width = 132
+    for sym in ("ES", "NQ", "ES+NQ"):
+        print("=" * width)
+        print(f"{sym} RESULTS" + ("  (two $%s accounts added together)" % f"{capital:,.0f}" if sym == "ES+NQ" else ""))
+        print("-" * width)
+        print(
+            f"{'STRATEGY NAME':<34} | {'SYM':<5} | {'TRADES':>6} | {'W/BE/L':>11} | {'WIN %':>6} | {'NET PnL ($)':>12} | "
+            f"{'PF':>5} | {'SHARPE':>6} | {'MAX DD %':>8} | {'MAX DD ($)':>10} | {'AVG R':>6} | {'TOTAL R':>8}"
+        )
+        print("-" * width)
+        for key in VARIANT_KEYS:
             rows = [t for t in trades if t["variant"] == key and (sym == "ES+NQ" or t["symbol"] == sym)]
             if not rows:
                 continue
-            rs = [t["r_multiple"] for t in rows]
-            w = sum(1 for t in rows if t["exit_reason"] != "BE_TRAILED_SL" and t["net_pnl"] > 0)
-            be = sum(1 for t in rows if t["exit_reason"] == "BE_TRAILED_SL")
-            gain = sum(r for r in rs if r > 0)
-            loss = -sum(r for r in rs if r < 0)
-            pf = f"{gain / loss:.2f}" if loss > 0 else "INF"
+            m = table_metrics(rows, capital * (2 if sym == "ES+NQ" else 1), days)
+            pf = f"{m['pf']:.2f}" if m["pf"] != float("inf") else "INF"
+            wbl = f"{m['w']}/{m['be']}/{m['l']}"
             print(
-                f"{cfg.variants[key].name:<34} | {sym:<5} | {len(rows):>6} | {f'{w}/{be}/{len(rows) - w - be}':>11} | "
-                f"{sum(rs) / len(rs):>+5.2f}R | {sum(rs):>+7.1f}R | {pf:>6} | {sum(t['net_pnl'] for t in rows):>+12.2f}"
+                f"{cfg.variants[key].name:<34} | {sym:<5} | {m['n']:>6} | {wbl:>11} | "
+                f"{m['w'] / m['n'] * 100:>5.1f}% | {m['pnl']:>+12.2f} | {pf:>5} | {m['sharpe']:>6.2f} | "
+                f"{m['dd_pct']:>7.2f}% | {m['dd_usd']:>10.0f} | {m['avg_r']:>+5.2f}R | {m['tot_r']:>+7.1f}R"
             )
-        print("-" * 104)
+        print("=" * width)
+        print()
+    print("NOTES:")
+    print("  W/BE/L   BE = the stop was really moved (trailed / breakeven). A partial profit followed by the rest")
+    print("           stopped at the ORIGINAL stop is a W (main.py's engine label calls it BE). WIN % = W / trades.")
+    print("  PF       gross $ won / gross $ lost.  AVG R / TOTAL R: R = points / initial risk (slippage in, commission out).")
+    print("  SHARPE   daily net PnL / capital, annualised with sqrt(252), every weekday counted (main.py uses minute equity).")
+    print("  MAX DD   on the closed-trade equity curve from the start capital (main.py also counts open-trade swings).")
+    print("           Every trade risks a fixed ~$1,000, so PnL adds up across the yearly chunks.")
 
 
 def run_all(allow_dirty: bool = False) -> None:
