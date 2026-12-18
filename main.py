@@ -309,6 +309,35 @@ def _print_tradingview_audit_log(
     print("#" * 105 + "\n")
 
 
+def run_cross_index_pair(
+    cfg: RunConfig,
+    engines: Dict[str, Any],
+    df_es_1m: pd.DataFrame,
+    df_nq_1m: pd.DataFrame,
+    variant_key: str,
+) -> Tuple[BacktestResult, ICTMultiTimeframeStrategy, BacktestResult, ICTMultiTimeframeStrategy]:
+    """Run one variant on ES and NQ with cross-index arbitration (max 1 trade a day across both)."""
+    # Pass 1: Independent discovery (no ES-first bias)
+    s_es_p1 = build_strategy(cfg, variant_key, "ES")
+    r_es_p1 = engines["ES"].run(df_es_1m, strategy=s_es_p1, df_secondary=df_nq_1m, precompute_domain=True)
+
+    s_nq_p1 = build_strategy(cfg, variant_key, "NQ")
+    r_nq_p1 = engines["NQ"].run(df_nq_1m, strategy=s_nq_p1, df_secondary=df_es_1m, precompute_domain=True)
+
+    # Arbitrate dates where both ES and NQ triggered (time lead -> leader vs. consolidator)
+    blocked_for_es, blocked_for_nq = ICTExperienceLayer.resolve_cross_index_winners(
+        r_es_p1, r_nq_p1, df_es_1m, df_nq_1m, tie_window_minutes=0
+    )
+
+    # Pass 2: Locked portfolio run (instant — domain already cached in RAM)
+    s_es = build_strategy(cfg, variant_key, "ES", shared_daily_trade_dates=blocked_for_es)
+    r_es = engines["ES"].run(df_es_1m, strategy=s_es, df_secondary=df_nq_1m, precompute_domain=True)
+
+    s_nq = build_strategy(cfg, variant_key, "NQ", shared_daily_trade_dates=blocked_for_nq)
+    r_nq = engines["NQ"].run(df_nq_1m, strategy=s_nq, df_secondary=df_es_1m, precompute_domain=True)
+    return r_es, s_es, r_nq, s_nq
+
+
 def run_backtest_suite(es_path: Path, nq_path: Path) -> None:
     print("1. Loading 1-minute historical data (ES & NQ)...")
     if USE_DATABENTO_5Y:
@@ -334,25 +363,7 @@ def run_backtest_suite(es_path: Path, nq_path: Path) -> None:
     def _run_cross_index_pair(
         variant_key: str,
     ) -> Tuple[BacktestResult, ICTMultiTimeframeStrategy, BacktestResult, ICTMultiTimeframeStrategy]:
-        # Pass 1: Independent discovery (no ES-first bias)
-        s_es_p1 = build_strategy(CONFIG, variant_key, "ES")
-        r_es_p1 = engines["ES"].run(df_es_1m, strategy=s_es_p1, df_secondary=df_nq_1m, precompute_domain=True)
-
-        s_nq_p1 = build_strategy(CONFIG, variant_key, "NQ")
-        r_nq_p1 = engines["NQ"].run(df_nq_1m, strategy=s_nq_p1, df_secondary=df_es_1m, precompute_domain=True)
-
-        # Arbitrate dates where both ES and NQ triggered (time lead -> leader vs. consolidator)
-        blocked_for_es, blocked_for_nq = ICTExperienceLayer.resolve_cross_index_winners(
-            r_es_p1, r_nq_p1, df_es_1m, df_nq_1m, tie_window_minutes=0
-        )
-
-        # Pass 2: Locked portfolio run (instant — domain already cached in RAM)
-        s_es = build_strategy(CONFIG, variant_key, "ES", shared_daily_trade_dates=blocked_for_es)
-        r_es = engines["ES"].run(df_es_1m, strategy=s_es, df_secondary=df_nq_1m, precompute_domain=True)
-
-        s_nq = build_strategy(CONFIG, variant_key, "NQ", shared_daily_trade_dates=blocked_for_nq)
-        r_nq = engines["NQ"].run(df_nq_1m, strategy=s_nq, df_secondary=df_es_1m, precompute_domain=True)
-        return r_es, s_es, r_nq, s_nq
+        return run_cross_index_pair(CONFIG, engines, df_es_1m, df_nq_1m, variant_key)
 
     es_results: List[BacktestResult] = []
     nq_results: List[BacktestResult] = []
