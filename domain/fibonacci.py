@@ -97,6 +97,8 @@ def track_fibonacci_ranges(df: pd.DataFrame, swings: List[Dict]) -> List[Fibonac
         return fib_ranges
 
     times = df.index
+    # Plain list for per-bar reads: indexing a DatetimeIndex one element at a time is ~15x slower.
+    times_list = times.tolist()
     high_arr = df["high"].to_numpy()
     low_arr = df["low"].to_numpy()
     close_arr = df["close"].to_numpy()
@@ -210,7 +212,7 @@ def track_fibonacci_ranges(df: pd.DataFrame, swings: List[Dict]) -> List[Fibonac
     # and track OTE (0.62 - 0.79) mitigation & breaks.
     for fib in fib_ranges:
         start_pos = times.searchsorted(fib.start_time, side="left")
-        end_time = fib.break_time if fib.break_time is not None else times[-1]
+        end_time = fib.break_time if fib.break_time is not None else times_list[-1]
         end_pos = times.searchsorted(end_time, side="right")
 
         extreme_search_end = times.searchsorted(fib.extreme_time, side="right")
@@ -219,18 +221,18 @@ def track_fibonacci_ranges(df: pd.DataFrame, swings: List[Dict]) -> List[Fibonac
             for pos in range(start_pos, window_end):
                 if high_arr[pos] >= fib.extreme_price:
                     fib.extreme_price = float(high_arr[pos])
-                    fib.extreme_time = times[pos]
+                    fib.extreme_time = times_list[pos]
         else:
             for pos in range(start_pos, window_end):
                 if low_arr[pos] <= fib.extreme_price:
                     fib.extreme_price = float(low_arr[pos])
-                    fib.extreme_time = times[pos]
+                    fib.extreme_time = times_list[pos]
 
         scan_start = times.searchsorted(fib.extreme_time, side="right")
         ote_low, ote_high = fib.ote_bounds
 
         for pos in range(scan_start, end_pos):
-            t = times[pos]
+            t = times_list[pos]
             c_high = high_arr[pos]
             c_low = low_arr[pos]
             c_close = close_arr[pos]

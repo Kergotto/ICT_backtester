@@ -90,6 +90,8 @@ def track_dealing_ranges(df: pd.DataFrame, swings: List[Dict]) -> List[DealingRa
     )
     if has_ohlc:
         times = df.index
+        # Plain list for per-bar reads: indexing a DatetimeIndex one element at a time is ~15x slower.
+        times_list = times.tolist()
         high_arr = df["high"].to_numpy()
         low_arr = df["low"].to_numpy()
         close_arr = df["close"].to_numpy()
@@ -129,7 +131,7 @@ def track_dealing_ranges(df: pd.DataFrame, swings: List[Dict]) -> List[DealingRa
             end_pos = len(times)
 
             for pos in range(start_pos, end_pos):
-                t = times[pos]
+                t = times_list[pos]
                 c_high = high_arr[pos]
                 c_low = low_arr[pos]
                 c_close = close_arr[pos]

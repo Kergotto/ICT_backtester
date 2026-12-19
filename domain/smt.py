@@ -53,6 +53,25 @@ def _ts_to_ns(ts: pd.Timestamp) -> int:
     return int(ts.as_unit("ns").value) if hasattr(ts, "as_unit") else int(ts.value)
 
 
+# Index -> list of Timestamps, reused while the very same Index object is passed again (the SMT
+# detectors convert the same 1m / LTF index once per timeframe). Index objects are immutable and the
+# cache holds a reference, so an identity hit always means identical content. Callers only read
+# the returned lists.
+_TIMES_LIST_CACHE: List[Tuple[pd.Index, List[pd.Timestamp]]] = []
+_TIMES_LIST_CACHE_SIZE = 6
+
+
+def _times_list(idx: pd.Index) -> List[pd.Timestamp]:
+    for cached_idx, cached_list in _TIMES_LIST_CACHE:
+        if cached_idx is idx:
+            return cached_list
+    lst = idx.tolist()
+    _TIMES_LIST_CACHE.append((idx, lst))
+    if len(_TIMES_LIST_CACHE) > _TIMES_LIST_CACHE_SIZE:
+        _TIMES_LIST_CACHE.pop(0)
+    return lst
+
+
 def _index_to_ns(idx: pd.DatetimeIndex) -> np.ndarray:
     if len(idx) == 0:
         return np.empty(0, dtype=np.int64)
@@ -936,9 +955,9 @@ def detect_smt_divergence(
     res_es_ohlc = not df_es_res.empty and all(c in df_es_res.columns for c in ('high', 'low')) and len(df_es_res) > 1
     res_nq_ohlc = not df_nq_res.empty and all(c in df_nq_res.columns for c in ('high', 'low')) and len(df_nq_res) > 1
     res_es_times_ns = _index_to_ns(df_es_res.index).tolist() if res_es_ohlc else []
-    res_es_times_list = df_es_res.index.tolist() if res_es_ohlc else []
+    res_es_times_list = _times_list(df_es_res.index) if res_es_ohlc else []
     res_nq_times_ns = _index_to_ns(df_nq_res.index).tolist() if res_nq_ohlc else []
-    res_nq_times_list = df_nq_res.index.tolist() if res_nq_ohlc else []
+    res_nq_times_list = _times_list(df_nq_res.index) if res_nq_ohlc else []
     res_es_high = df_es_res['high'].to_numpy(dtype=float, copy=False) if res_es_ohlc else np.empty(0, dtype=float)
     res_es_low = df_es_res['low'].to_numpy(dtype=float, copy=False) if res_es_ohlc else np.empty(0, dtype=float)
     res_nq_high = df_nq_res['high'].to_numpy(dtype=float, copy=False) if res_nq_ohlc else np.empty(0, dtype=float)
@@ -1034,7 +1053,7 @@ def detect_smt_divergence(
         return _deep_side_ok("ES", kind, es_t, es_px) and _deep_side_ok("NQ", kind, nq_t, nq_px)
 
     es_times_ns = _index_to_ns(df_es.index).tolist() if not df_es.empty else []
-    es_times_list = df_es.index.tolist() if not df_es.empty else []
+    es_times_list = _times_list(df_es.index) if not df_es.empty else []
     nq_times_ns = _index_to_ns(df_nq.index).tolist() if not df_nq.empty else []
     n_es_bars = len(es_times_ns)
     n_nq_bars = len(nq_times_ns)
@@ -1050,9 +1069,9 @@ def detect_smt_divergence(
     has_ltf_nq_ohlc = has_ltf_nq_close and 'high' in df_nq_ltf.columns and 'low' in df_nq_ltf.columns and len(df_nq_ltf) > 1
 
     ltf_es_times_ns = _index_to_ns(df_es_ltf.index).tolist() if has_ltf_es_close else []
-    ltf_es_times_list = df_es_ltf.index.tolist() if has_ltf_es_close else []
+    ltf_es_times_list = _times_list(df_es_ltf.index) if has_ltf_es_close else []
     ltf_nq_times_ns = _index_to_ns(df_nq_ltf.index).tolist() if has_ltf_nq_close else []
-    ltf_nq_times_list = df_nq_ltf.index.tolist() if has_ltf_nq_close else []
+    ltf_nq_times_list = _times_list(df_nq_ltf.index) if has_ltf_nq_close else []
     n_ltf_es = len(ltf_es_times_ns)
     n_ltf_nq = len(ltf_nq_times_ns)
 
@@ -1089,6 +1108,96 @@ def detect_smt_divergence(
 
     bisect_left = bisect.bisect_left
     bisect_right = bisect.bisect_right
+
+    # The companion of a reference swing depends only on the reference (and the side and fallback
+    # flag); every other argument is fixed for this call. The candidate loops re-asked it for every
+    # candidate (millions of calls per month), so it is memoized. The returned dicts are only read.
+    companion_cache: Dict[Tuple[bool, int, bool], Optional[Tuple[int, Dict[str, Any]]]] = {}
+
+    def _companion_memo(prev_time, prev_ns, swings, swings_ns, extreme_arr, primary_set, is_high, fallback):
+        key = (is_high, prev_ns, fallback)
+        if key in companion_cache:
+            return companion_cache[key]
+        res = _get_htf_companion_swing_ns(
+            prev_time, prev_ns, swings, swings_ns, nq_times_ns, extreme_arr,
+            max_diff_ns=sync_ns, htf_min=htf_min, is_high=is_high,
+            primary_swing_times_ns_set=primary_set,
+            allow_bar_fallback=fallback,
+        )
+        companion_cache[key] = res
+        return res
+
+    # Per-reference facts that do not depend on the candidate: the companion swing, the deep-reference
+    # check and its one-bar fallback. With them, the candidate loops below can drop, in one vectorized
+    # step, every reference that would hit a `continue` before any state changes (too close to the
+    # sweep, no companion, companion not earlier, failed deep check, failed algebraic pre-filter).
+    # The loop body itself is unchanged and still runs all of those checks on what remains.
+    _I64_MAX = np.iinfo(np.int64).max
+
+    def _reference_arrays(is_high: bool) -> Dict[str, np.ndarray]:
+        sw = es_highs if is_high else es_lows
+        sw_ns = es_high_ns if is_high else es_low_ns
+        sw_px = es_high_prices if is_high else es_low_prices
+        nq_sw = nq_highs if is_high else nq_lows
+        nq_sw_ns = nq_high_ns if is_high else nq_low_ns
+        nq_arr = nq_high_arr if is_high else nq_low_arr
+        prim_set = es_high_ns_set if is_high else es_low_ns_set
+        kind = "SwingHigh" if is_high else "SwingLow"
+        n_sw = len(sw)
+        a = {
+            "ns": np.asarray(sw_ns, dtype=np.int64),
+            "px": np.asarray(sw_px, dtype=float),
+            "comp_ok": np.zeros(n_sw, dtype=bool),
+            "comp_ns": np.full(n_sw, _I64_MAX, dtype=np.int64),
+            "comp_px": np.full(n_sw, np.nan),
+            "deep_ok_comp": np.zeros(n_sw, dtype=bool),
+            "alt_ok": np.zeros(n_sw, dtype=bool),
+            "alt_ns": np.full(n_sw, _I64_MAX, dtype=np.int64),
+            "alt_px": np.full(n_sw, np.nan),
+            "deep_ok_alt": np.zeros(n_sw, dtype=bool),
+        }
+        for k in range(n_sw):
+            t_k, ns_k, px_k = sw[k]['time'], sw_ns[k], sw_px[k]
+            comp_k = _companion_memo(t_k, ns_k, nq_sw, nq_sw_ns, nq_arr, prim_set, is_high, htf_min != 240)
+            if comp_k is not None:
+                a["comp_ok"][k] = True
+                a["comp_ns"][k] = comp_k[0]
+                a["comp_px"][k] = float(comp_k[1]['price'])
+                if deep_ref_keys is not None:
+                    a["deep_ok_comp"][k] = _is_deep_ref_ok(kind, t_k, px_k, comp_k[1]['time'], float(comp_k[1]['price']))
+            if deep_ref_keys is not None:
+                alt_k = _companion_memo(t_k, ns_k, nq_sw, nq_sw_ns, nq_arr, prim_set, is_high, False)
+                if alt_k is not None:
+                    a["alt_ok"][k] = True
+                    a["alt_ns"][k] = alt_k[0]
+                    a["alt_px"][k] = float(alt_k[1]['price'])
+                    a["deep_ok_alt"][k] = _is_deep_ref_ok(kind, t_k, px_k, alt_k[1]['time'], float(alt_k[1]['price']))
+        return a
+
+    def _candidate_refs(a: Dict[str, np.ndarray], is_high: bool, lo: int, hi: int, sweep_start_ns: int,
+                        c_es_price: float, c_nq_ns: int, c_nq_price: float) -> List[int]:
+        """Reference indices in [lo, hi) that can pass the loop's early checks, newest first."""
+        if hi <= lo:
+            return []
+        sl = slice(lo, hi)
+        es_px = a["px"][sl]
+        ok = ((sweep_start_ns - a["ns"][sl]) >= min_sep_ns) & a["comp_ok"][sl] & (a["comp_ns"][sl] < c_nq_ns)
+
+        def _prefilter(nq_px: np.ndarray) -> np.ndarray:
+            if is_high:
+                return ((c_es_price > es_px) & (c_nq_price < nq_px)) | ((c_nq_price > nq_px) & (c_es_price < es_px))
+            return ((c_es_price < es_px) & (c_nq_price > nq_px)) | ((c_nq_price < nq_px) & (c_es_price > es_px))
+
+        pre_comp = _prefilter(a["comp_px"][sl])
+        if deep_ref_keys is not None:
+            is_deep = np.arange(lo, hi) < (hi - SMT_REF_LOOKBACK_SWINGS)
+            deep_ok_comp = a["deep_ok_comp"][sl]
+            alt_valid = a["alt_ok"][sl] & (a["alt_ns"][sl] < c_nq_ns) & a["deep_ok_alt"][sl]
+            deep_path = (deep_ok_comp & pre_comp) | (~deep_ok_comp & alt_valid & _prefilter(a["alt_px"][sl]))
+            ok &= np.where(is_deep, deep_path, pre_comp)
+        else:
+            ok &= pre_comp
+        return (lo + np.flatnonzero(ok))[::-1].tolist()
 
     bear_candidates: List[Tuple[pd.Timestamp, int, float, pd.Timestamp, int, float]] = []
     if htf_min < 240:
@@ -1129,6 +1238,7 @@ def detect_smt_divergence(
     end_step = 5 if htf_min == 240 else 21
 
     # BEARISH SMT
+    bear_ref_arrays = _reference_arrays(True) if bear_candidates else None
     for c_es_time, c_es_ns, c_es_price, c_nq_time, c_nq_ns, c_nq_price in bear_candidates:
         if c_es_ns >= c_nq_ns:
             max_cand_ns = c_es_ns
@@ -1142,10 +1252,12 @@ def detect_smt_divergence(
         prior_idx = bisect_left(es_high_ns, sweep_start_ns)
         lo_prior = max(0, prior_idx - ref_lookback)
 
-        p_seq = [(p, False) for p in range(prior_idx - 1, lo_prior - 1, -1)]
+        refs_desc = _candidate_refs(bear_ref_arrays, True, lo_prior, prior_idx, sweep_start_ns,
+                                    c_es_price, c_nq_ns, c_nq_price)
+        p_seq = [(p, False) for p in refs_desc]
         if htf_min >= SMT_RECREATION_MIN_TF:
             # Second pass: a recreated SMT is only used when no SMT on an untaken reference exists.
-            p_seq += [(p, True) for p in range(prior_idx - 1, lo_prior - 1, -1)]
+            p_seq += [(p, True) for p in refs_desc]
         reanchor_from = None
         reanchor_max_idx = None
         reanchor_cands: List[Dict[str, Any]] = []
@@ -1161,12 +1273,8 @@ def detect_smt_divergence(
             prev_es = es_highs[p_idx]
             prev_es_price = es_high_prices[p_idx]
 
-            comp = _get_htf_companion_swing_ns(
-                prev_es['time'], prev_es_ns, nq_highs, nq_high_ns, nq_times_ns, nq_high_arr,
-                max_diff_ns=sync_ns, htf_min=htf_min, is_high=True,
-                primary_swing_times_ns_set=es_high_ns_set,
-                allow_bar_fallback=(htf_min != 240),
-            )
+            comp = _companion_memo(
+                prev_es['time'], prev_es_ns, nq_highs, nq_high_ns, nq_high_arr, es_high_ns_set, True, htf_min != 240)
             if comp is None:
                 continue
             prev_nq_ns, prev_nq = comp
@@ -1179,12 +1287,8 @@ def detect_smt_divergence(
                 # A deep reference must be a genuine HTF swing on BOTH indices: retry with the
                 # companion's true swing within one bar instead of the same-time candle
                 # (Oct 23: ES 1h low 10:00 @ 7648.50, NQ 1h low 09:00 @ 28987.00).
-                alt = _get_htf_companion_swing_ns(
-                    prev_es['time'], prev_es_ns, nq_highs, nq_high_ns, nq_times_ns, nq_high_arr,
-                    max_diff_ns=sync_ns, htf_min=htf_min, is_high=True,
-                    primary_swing_times_ns_set=es_high_ns_set,
-                    allow_bar_fallback=False,
-                )
+                alt = _companion_memo(
+                    prev_es['time'], prev_es_ns, nq_highs, nq_high_ns, nq_high_arr, es_high_ns_set, True, False)
                 if alt is None or alt[0] >= c_nq_ns or not _is_deep_ref_ok(
                         "SwingHigh", prev_es['time'], prev_es_price, alt[1]['time'], float(alt[1]['price'])):
                     continue
@@ -1597,6 +1701,7 @@ def detect_smt_divergence(
             ))
 
     # BULLISH SMT
+    bull_ref_arrays = _reference_arrays(False) if bull_candidates else None
     for c_es_time, c_es_ns, c_es_price, c_nq_time, c_nq_ns, c_nq_price in bull_candidates:
         if c_es_ns >= c_nq_ns:
             max_cand_ns = c_es_ns
@@ -1610,10 +1715,12 @@ def detect_smt_divergence(
         prior_idx = bisect_left(es_low_ns, sweep_start_ns)
         lo_prior = max(0, prior_idx - ref_lookback)
 
-        p_seq = [(p, False) for p in range(prior_idx - 1, lo_prior - 1, -1)]
+        refs_desc = _candidate_refs(bull_ref_arrays, False, lo_prior, prior_idx, sweep_start_ns,
+                                    c_es_price, c_nq_ns, c_nq_price)
+        p_seq = [(p, False) for p in refs_desc]
         if htf_min >= SMT_RECREATION_MIN_TF:
             # Second pass: a recreated SMT is only used when no SMT on an untaken reference exists.
-            p_seq += [(p, True) for p in range(prior_idx - 1, lo_prior - 1, -1)]
+            p_seq += [(p, True) for p in refs_desc]
         reanchor_from = None
         reanchor_max_idx = None
         reanchor_cands: List[Dict[str, Any]] = []
@@ -1629,12 +1736,8 @@ def detect_smt_divergence(
             prev_es = es_lows[p_idx]
             prev_es_price = es_low_prices[p_idx]
 
-            comp = _get_htf_companion_swing_ns(
-                prev_es['time'], prev_es_ns, nq_lows, nq_low_ns, nq_times_ns, nq_low_arr,
-                max_diff_ns=sync_ns, htf_min=htf_min, is_high=False,
-                primary_swing_times_ns_set=es_low_ns_set,
-                allow_bar_fallback=(htf_min != 240),
-            )
+            comp = _companion_memo(
+                prev_es['time'], prev_es_ns, nq_lows, nq_low_ns, nq_low_arr, es_low_ns_set, False, htf_min != 240)
             if comp is None:
                 continue
             prev_nq_ns, prev_nq = comp
@@ -1647,12 +1750,8 @@ def detect_smt_divergence(
                 # A deep reference must be a genuine HTF swing on BOTH indices: retry with the
                 # companion's true swing within one bar instead of the same-time candle
                 # (Oct 23: ES 1h low 10:00 @ 7648.50, NQ 1h low 09:00 @ 28987.00).
-                alt = _get_htf_companion_swing_ns(
-                    prev_es['time'], prev_es_ns, nq_lows, nq_low_ns, nq_times_ns, nq_low_arr,
-                    max_diff_ns=sync_ns, htf_min=htf_min, is_high=False,
-                    primary_swing_times_ns_set=es_low_ns_set,
-                    allow_bar_fallback=False,
-                )
+                alt = _companion_memo(
+                    prev_es['time'], prev_es_ns, nq_lows, nq_low_ns, nq_low_arr, es_low_ns_set, False, False)
                 if alt is None or alt[0] >= c_nq_ns or not _is_deep_ref_ok(
                         "SwingLow", prev_es['time'], prev_es_price, alt[1]['time'], float(alt[1]['price'])):
                     continue

@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 
 from domain.fvg import FairValueGap
-from engine.event_bus import BarContext, history_rows, swings_since
+from engine.event_bus import BarContext, history_len, history_rows, history_tail, swings_since
 from engine.portfolio import Portfolio
 from strategies.news_calendar import (  # noqa: F401  (load_fomc_statement_dates re-exported)
     BLOCKABLE_NEWS_CATEGORIES,
@@ -408,7 +408,7 @@ class ICTExperienceLayer:
         if not self.config.enable_anti_chasing:
             return True, ""
 
-        recent_6 = ctx.history_df.iloc[-6:]
+        recent_6 = history_tail(ctx, 6)
         if direction == "LONG":
             dist_from_manipulation = ctx.close - float(recent_6["low"].min())
         else:
@@ -1072,7 +1072,7 @@ class ICTExperienceLayer:
             # When no intermediate Priority-1 pool exists before FullTP (e.g. Oct 26 NQ Short @ 09:40 to 29072.75 @ 2.35R,
             # or Oct 21 ES Short @ 09:42 to 7757.25 @ 1.67R), check if an unbroken NY Opening Range Low/High sits ahead
             # with >= 0.80R room to FullTP. Use body closure (min/max of open, close) when >= 0.70R, or wick if body < 0.70R.
-            if enable_partials and len(ctx.history_df) >= 25:
+            if enable_partials and history_len(ctx) >= 25:
                 ny_open_ts = ctx.timestamp.replace(hour=9, minute=30, second=0, microsecond=0)
                 or_cutoff_ts = ctx.timestamp - pd.Timedelta(minutes=5)
                 or_df = history_rows(ctx, lo=ny_open_ts, hi=or_cutoff_ts)
@@ -1171,7 +1171,7 @@ class ICTExperienceLayer:
                 best["partial_targets"] = []
                 return best, ""
 
-        if len(ctx.history_df) < 25:
+        if history_len(ctx) < 25:
             default_tp = (
                 fill_price + (actual_risk_pts * reward_risk_ratio)
                 if direction == "LONG"

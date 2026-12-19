@@ -117,22 +117,24 @@ def _detect_fvgs_indexed(df: pd.DataFrame) -> Tuple[List[FairValueGap], List[int
 
     fvgs: List[FairValueGap] = []
     bar_indices: List[int] = []
+    # Box only the creation bars' timestamps, in one vectorized step (element-wise index reads are slow).
+    creation_times = times[any_indices + 2].tolist()
 
-    for k in any_indices.tolist():
+    for j, k in enumerate(any_indices.tolist()):
         bar_i = k + 2
         if bisi_mask[k]:
             fvgs.append(FairValueGap(
                 fvg_type='BISI',
                 top=float(c3_low[k]),
                 bottom=float(c1_high[k]),
-                creation_time=times[bar_i],
+                creation_time=creation_times[j],
             ))
         else:
             fvgs.append(FairValueGap(
                 fvg_type='SIBI',
                 top=float(c1_low[k]),
                 bottom=float(c3_high[k]),
-                creation_time=times[bar_i],
+                creation_time=creation_times[j],
             ))
         bar_indices.append(bar_i)
 
@@ -160,7 +162,8 @@ def track_fvgs(df: pd.DataFrame) -> List[FairValueGap]:
     highs = df['high'].to_numpy(dtype=float).tolist()
     lows = df['low'].to_numpy(dtype=float).tolist()
     closes = df['close'].to_numpy(dtype=float).tolist()
-    times = df.index
+    # Plain list for per-bar reads: indexing a DatetimeIndex one element at a time is ~15x slower.
+    times = df.index.tolist()
 
     bisi_unfilled: List[Tuple[float, int, FairValueGap]] = []
     bisi_filled: List[Tuple[float, int, FairValueGap]] = []

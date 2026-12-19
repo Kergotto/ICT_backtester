@@ -187,6 +187,8 @@ class GapEngine:
 
     def __init__(self):
         self.active_gaps: List[WeekendGap] = []
+        # The not-yet-filled gaps, in creation order (a filled gap never reopens).
+        self.open_gaps: List[WeekendGap] = []
         self._last_candle_time: Optional[pd.Timestamp] = None
         self._last_close_price: float = 0.0
 
@@ -204,8 +206,9 @@ class GapEngine:
                     sunday_open_price=open_price
                 )
                 self.active_gaps.append(new_gap)
+                self.open_gaps.append(new_gap)
 
-        if self.active_gaps:
+        if self.open_gaps:
             self._check_fills(high, low)
 
         self._last_candle_time = timestamp
@@ -213,15 +216,20 @@ class GapEngine:
 
     def _check_fills(self, current_high: float, current_low: float):
         """Marks gaps as filled when price reaches the origin of the gap."""
-        for gap in self.active_gaps:
+        filled_any = False
+        for gap in self.open_gaps:
             if not gap.is_filled:
                 is_gap_up = gap.sunday_open_price > gap.friday_close_price
                 if is_gap_up:
                     if current_low <= gap.lower_bound:
                         gap.is_filled = True
+                        filled_any = True
                 else:
                     if current_high >= gap.upper_bound:
                         gap.is_filled = True
+                        filled_any = True
+        if filled_any:
+            self.open_gaps = [g for g in self.open_gaps if not g.is_filled]
 
 
 class TickTolerance:

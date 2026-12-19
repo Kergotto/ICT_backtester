@@ -48,6 +48,8 @@ _FAR_FUTURE_NS: int = 1 << 62
 
 
 def _ts_to_ns(ts: pd.Timestamp) -> int:
+    if type(ts) is pd.Timestamp:
+        return ts.value  # Timestamp.value is in nanoseconds whatever the Timestamp's unit
     return int(ts.as_unit("ns").value) if hasattr(ts, "as_unit") else int(ts.value)
 
 
@@ -340,6 +342,23 @@ def _bar_ctx_history_set(self: BarContext, value: Any) -> None:
 
 
 BarContext.history_df = property(_bar_ctx_history_get, _bar_ctx_history_set)  # type: ignore[assignment]
+
+
+def history_len(ctx: "BarContext") -> int:
+    """len(ctx.history_df), without building the slice."""
+    h = ctx.__dict__.get("_history_df")
+    if isinstance(h, _HistoryPrefix):
+        return min(h.end, len(h.df))
+    return len(ctx.history_df)
+
+
+def history_tail(ctx: "BarContext", n: int) -> pd.DataFrame:
+    """ctx.history_df.iloc[-n:] (the last n closed bars), without building the whole prefix."""
+    h = ctx.__dict__.get("_history_df")
+    if isinstance(h, _HistoryPrefix) and n > 0:
+        end = min(h.end, len(h.df))
+        return h.df.iloc[max(0, end - n):end]
+    return ctx.history_df.iloc[-n:]
 # True when ctx.history_df has a sorted (monotonic increasing) time index; set by the engine.
 # Contexts built by hand (tests) keep False, so history_rows() falls back to boolean masks.
 BarContext.history_sorted = False  # type: ignore[attr-defined]
@@ -405,6 +424,15 @@ def history_rows(
     On the engine's sorted history this is a searchsorted slice instead of a mask over the whole
     history (which grows with the run length).
     """
+    h = ctx.__dict__.get("_history_df")
+    if isinstance(h, _HistoryPrefix) and getattr(ctx, "history_sorted", False):
+        # Sorted index: searching the full index and clipping at the prefix end gives the same
+        # positions as searching the prefix itself.
+        df, end = h.df, min(h.end, len(h.df))
+        idx = df.index
+        start = 0 if lo is None else min(int(idx.searchsorted(lo, side="left" if lo_inclusive else "right")), end)
+        stop = end if hi is None else min(int(idx.searchsorted(hi, side="right" if hi_inclusive else "left")), end)
+        return df.iloc[start:max(start, stop)]
     df = ctx.history_df
     if not getattr(ctx, "history_sorted", False):
         mask = np.ones(len(df), dtype=bool)
@@ -445,8 +473,8 @@ def calculate_metrics(portfolio: Portfolio, strategy_name: str, symbol: str) -> 
     trades = portfolio.closed_trades
     total_trades = len(trades)
 
-    if portfolio.equity_curve:
-        equity_df = pd.DataFrame(portfolio.equity_curve).set_index("timestamp")
+    if portfolio._eq_ts:
+        equity_df = portfolio.equity_frame()
         final_equity = float(equity_df["equity"].iloc[-1])
     else:
         equity_df = pd.DataFrame(columns=["cash", "unrealized_pnl", "equity"])
@@ -542,6 +570,9 @@ class BacktestEngine:
         self.bypass_cache = bool(bypass_cache)
         self.cache_dir = Path(cache_dir)
         self._domain_cache_key: Optional[Tuple[Any, ...]] = None
+        # (index, index.tolist()) of the last primary index: variants and both arbitration
+        # passes re-run the same DataFrame. Index objects are immutable; the list is only read.
+        self._index_list_cache: Optional[Tuple[pd.Index, List[pd.Timestamp]]] = None
         self._domain_cache: Optional[Dict[str, Any]] = None
 
     @classmethod
@@ -1170,6 +1201,8 @@ class BacktestEngine:
 
         times = df_active.index
         times_ns = _index_to_ns(times)
+        # First bar, read once (it was re-read from the index ~80k times a month inside the pool loops).
+        times_first = times[0] if len(times) else None
         highs = df_active["high"].to_numpy(dtype=float)
         lows = df_active["low"].to_numpy(dtype=float)
         closes = df_active["close"].to_numpy(dtype=float)
@@ -1355,7 +1388,7 @@ class BacktestEngine:
                             aug_4h = _augment_4h_leg_origin_swings(df_htf, base_htf_sw)
                             sw_for_liq = [
                                 s for s in aug_4h
-                                if s in base_htf_sw or s["time"] < times[0]
+                                if s in base_htf_sw or s["time"] < times_first
                             ]
                         else:
                             sw_for_liq = base_htf_sw
@@ -1476,9 +1509,9 @@ class BacktestEngine:
                             l_15 = df_htf["low"].to_numpy(dtype=float)
                             o_15 = df_htf["open"].to_numpy(dtype=float)
                             c_15 = df_htf["close"].to_numpy(dtype=float)
-                            t_15 = df_htf.index
+                            t_15 = df_htf.index.tolist()  # plain list: per-element index reads are slow
                             for k_15 in range(1, len(df_htf) - 2):
-                                if t_15[k_15] < times[0]:
+                                if t_15[k_15] < times_first:
                                     continue
                                 # Mirror of the SSL rule below: the bounce candle must itself be
                                 # bullish (or wick above the prior candle's open). A bearish candle
@@ -1530,7 +1563,7 @@ class BacktestEngine:
                                     p.pool_type, p_price, scan_start_ts, htf_times, htf_highs, htf_lows, htf_closes,
                                     times_1m_ns=htf_times_ns,
                                 )
-                            if res_ts is not None and res_ts < times[0]:
+                            if res_ts is not None and res_ts < times_first:
                                 continue
 
                             is_duplicate = False
@@ -1978,6 +2011,14 @@ class BacktestEngine:
         self._domain_cache = bundle
         return bundle
 
+    def _index_list(self, idx: pd.Index) -> List[pd.Timestamp]:
+        cached = self._index_list_cache
+        if cached is not None and cached[0] is idx:
+            return cached[1]
+        lst = idx.tolist()
+        self._index_list_cache = (idx, lst)
+        return lst
+
     def run(
         self,
         df_primary: pd.DataFrame,
@@ -2010,7 +2051,7 @@ class BacktestEngine:
         times = df_primary.index
         times_ns = _index_to_ns(times)
         times_ns_list = times_ns.tolist()
-        times_list = times.tolist()
+        times_list = self._index_list(times)
         opens = df_primary["open"].to_numpy(dtype=float)
         highs = df_primary["high"].to_numpy(dtype=float)
         lows = df_primary["low"].to_numpy(dtype=float)
@@ -2353,7 +2394,7 @@ class BacktestEngine:
                 bt = t.time()
                 if not (entry_start <= bt <= entry_end):
                     _tm = pytime.perf_counter()
-                    portfolio.update_mark_to_market(t, {sym: c})
+                    portfolio.update_mark_to_market(t, {sym: c}, t_ns)
                     t_mtm_s += pytime.perf_counter() - _tm
                     bars_skipped += 1
                     continue
@@ -2395,7 +2436,7 @@ class BacktestEngine:
                     t_strategy_s += pytime.perf_counter() - _ts
 
                     _tm = pytime.perf_counter()
-                    portfolio.update_mark_to_market(t, {sym: c})
+                    portfolio.update_mark_to_market(t, {sym: c}, t_ns)
                     t_mtm_s += pytime.perf_counter() - _tm
                     bars_open_fast += 1
                     continue
@@ -2672,7 +2713,7 @@ class BacktestEngine:
                 }
                 liq_taken_lvl = combined_exh
                 taken_since_open = taken_major_all
-                vis_gaps = [g for g in gap_engine.active_gaps if not g.is_filled]
+                vis_gaps = list(gap_engine.open_gaps)
             else:
                 vis_sweeps, vis_sweep_details, vis_fvgs_1m, recent_fvgs_1m_all = [], [], [], []
                 active_dr_1m, active_fib_1m = None, None
@@ -2730,7 +2771,7 @@ class BacktestEngine:
             t_strategy_s += pytime.perf_counter() - _ts
 
             _tm = pytime.perf_counter()
-            portfolio.update_mark_to_market(t, {sym: c})
+            portfolio.update_mark_to_market(t, {sym: c}, t_ns)
             t_mtm_s += pytime.perf_counter() - _tm
 
         if portfolio.has_open_position(sym):
@@ -2743,10 +2784,7 @@ class BacktestEngine:
                 exit_reason="END_OF_DATA",
                 commission_per_side=self.commission_per_contract,
             )
-            if portfolio.equity_curve:
-                portfolio.equity_curve[-1]["cash"] = portfolio.cash
-                portfolio.equity_curve[-1]["unrealized_pnl"] = 0.0
-                portfolio.equity_curve[-1]["equity"] = portfolio.cash
+            portfolio.set_last_equity_to_cash()
 
         strategy_name = getattr(strategy, "name", strategy.__class__.__name__)
         _tmet = pytime.perf_counter()

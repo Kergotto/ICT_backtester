@@ -45,7 +45,9 @@ if str(ROOT) not in sys.path:
 # Tag new runs must match. Chunk files record the tag they ran under (the first 5-year run:
 # v1.1-frozen; v1.2-frozen adds the Vol-Scaled variant and leaves the others byte-identical,
 # which every subset run re-checks by re-running Exp (Fixed SL), see load_trades()).
-FREEZE_TAG = "v1.2-frozen"
+# v1.3-frozen is a speed-up only: the same rules, proven by re-running all 5 chunks with all
+# 6 variants and getting every trade of the v1.1 / v1.2 files back unchanged.
+FREEZE_TAG = "v1.3-frozen"
 RULE_PATHS = ["strategies", "engine", "domain", "core", "config", "run_config.py"]
 OUT_DIR = ROOT / "data" / "oos"
 CONFIG_PATH = ROOT / "config" / "default.toml"

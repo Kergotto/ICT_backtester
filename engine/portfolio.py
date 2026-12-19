@@ -3,6 +3,7 @@
 
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Any
+import numpy as np
 import pandas as pd
 
 
@@ -97,7 +98,46 @@ class Portfolio:
         self.cash: float = float(initial_capital)
         self.positions: Dict[str, Position] = {}
         self.closed_trades: List[TradeRecord] = []
-        self.equity_curve: List[Dict[str, Any]] = []
+        # Minute equity curve, stored as columns (one list per field) because a dict per bar
+        # was the slowest part of building the results. `equity_curve` rebuilds the old
+        # list-of-dicts view on demand; `equity_frame()` gives the DataFrame directly.
+        self._eq_ts: List[pd.Timestamp] = []
+        self._eq_ns: List[Optional[int]] = []
+        self._eq_cash: List[float] = []
+        self._eq_unrealized: List[float] = []
+        self._eq_equity: List[float] = []
+
+    @property
+    def equity_curve(self) -> List[Dict[str, Any]]:
+        """Read-only list-of-dicts view of the equity curve (built on each access)."""
+        return [
+            {"timestamp": ts, "cash": c, "unrealized_pnl": u, "equity": e}
+            for ts, c, u, e in zip(self._eq_ts, self._eq_cash, self._eq_unrealized, self._eq_equity)
+        ]
+
+    def set_last_equity_to_cash(self) -> None:
+        """After a final forced close: the last equity point holds only cash."""
+        if self._eq_ts:
+            self._eq_cash[-1] = self.cash
+            self._eq_unrealized[-1] = 0.0
+            self._eq_equity[-1] = self.cash
+
+    def equity_frame(self) -> pd.DataFrame:
+        """Equity curve as a DataFrame indexed by timestamp (same as DataFrame(equity_curve).set_index)."""
+        units = {getattr(ts, "unit", None) for ts in self._eq_ts}
+        if self._eq_ns and len(units) == 1 and None not in units and all(n is not None for n in self._eq_ns):
+            tz = self._eq_ts[0].tz
+            idx = pd.DatetimeIndex(np.asarray(self._eq_ns, dtype="int64").view("datetime64[ns]"))
+            idx = idx.tz_localize("UTC").tz_convert(tz) if tz is not None else idx
+            # Keep the timestamps' own resolution (the old DataFrame(list of dicts) path inferred it).
+            idx = idx.as_unit(units.pop())
+            idx.name = "timestamp"
+        else:
+            idx = pd.DatetimeIndex(self._eq_ts, name="timestamp")
+        return pd.DataFrame(
+            {"cash": self._eq_cash, "unrealized_pnl": self._eq_unrealized, "equity": self._eq_equity},
+            index=idx,
+        )
 
     @staticmethod
     def get_point_value(symbol: str) -> float:
@@ -314,8 +354,10 @@ class Portfolio:
         return " -> ".join(steps)
 
     def update_mark_to_market(
-        self, timestamp: pd.Timestamp, current_prices: Dict[str, float]
+        self, timestamp: pd.Timestamp, current_prices: Dict[str, float], timestamp_ns: Optional[int] = None
     ) -> float:
+        """Append one equity point. `timestamp_ns` (= timestamp.value) lets the engine skip
+        re-parsing every Timestamp when the curve becomes a DataFrame."""
         unrealized_pnl = 0.0
         for sym, pos in self.positions.items():
             if sym in current_prices:
@@ -323,12 +365,9 @@ class Portfolio:
                 unrealized_pnl += pts * self.get_point_value(sym) * pos.quantity * pos.remaining_fraction
 
         total_equity = self.cash + unrealized_pnl
-        self.equity_curve.append(
-            {
-                "timestamp": timestamp,
-                "cash": self.cash,
-                "unrealized_pnl": unrealized_pnl,
-                "equity": total_equity,
-            }
-        )
+        self._eq_ts.append(timestamp)
+        self._eq_ns.append(timestamp_ns)
+        self._eq_cash.append(self.cash)
+        self._eq_unrealized.append(unrealized_pnl)
+        self._eq_equity.append(total_equity)
         return total_equity

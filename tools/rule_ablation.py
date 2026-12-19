@@ -3,7 +3,7 @@
 """Rule-by-rule test of the experience layer over the 5-year out-of-sample period.
 
 Base: "ICT_Strategy+Exp (Fixed SL)" (Layers 1+2, min grade A, fixed stop, partials), exactly as
-frozen (the first run used v1.1-frozen; v1.2-frozen leaves this variant byte-identical). Each ablation switches ONE Layer 2 rule off (in memory, through the same
+frozen (the first run used v1.1-frozen; v1.2-frozen and the v1.3-frozen speed-up leave this variant byte-identical). Each ablation switches ONE Layer 2 rule off (in memory, through the same
 config builders as main.py) and re-runs the 5 years with the same chunks as tools/oos_run.py.
 
 A rule's value in a year = base total R - total R without the rule. Positive means the rule

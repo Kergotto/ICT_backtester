@@ -3,11 +3,12 @@
 
 from datetime import time
 from typing import Dict, List, Optional, Tuple, Any
+import numpy as np
 import pandas as pd
 
 from domain.fvg import FairValueGap, find_fvg_continuation_break
 from domain.liquidity import SessionManager
-from engine.event_bus import BarContext, history_rows
+from engine.event_bus import BarContext, history_len, history_rows, history_tail
 from engine.broker import SimulatedBroker
 from engine.portfolio import Portfolio
 from strategies.base import BaseStrategy
@@ -23,6 +24,60 @@ from strategies.trailing_stops import (
 
 
 _UNSET_TRAILING_MANAGER = object()
+
+
+_OHLC_COLS = ("open", "high", "low", "close")
+
+
+def _resample_ohlc_pandas(df: pd.DataFrame, tf_minutes: int) -> pd.DataFrame:
+    return df.resample(f"{tf_minutes}min", closed="left", label="left").agg(
+        {"open": "first", "high": "max", "low": "min", "close": "last"}
+    ).dropna()
+
+
+def resample_ohlc_left(df: pd.DataFrame, tf_minutes: int) -> pd.DataFrame:
+    """The same frame as `df.resample(f"{tf_minutes}min", closed="left", label="left")`
+    `.agg(first/max/min/last).dropna()`, built with numpy (the pandas resample per call was the
+    strategy's largest single cost). Bins follow pandas' default origin ("start_day": local
+    midnight of the first bar, then fixed steps in absolute time). Any input where the two could
+    differ (unsorted index, no time zone, NaN, non-float64 columns) goes through pandas itself.
+    tests/test_engine_speedups.py compares both on random data across DST changes and gaps.
+    """
+    idx = df.index
+    if (
+        len(df) == 0
+        or not isinstance(idx, pd.DatetimeIndex)
+        or idx.tz is None
+        or not idx.is_monotonic_increasing
+        or any(df[c].dtype != np.float64 for c in _OHLC_COLS)
+    ):
+        return _resample_ohlc_pandas(df, tf_minutes)
+    o, h, l, c = (df[col].to_numpy() for col in _OHLC_COLS)
+    if np.isnan(o).any() or np.isnan(h).any() or np.isnan(l).any() or np.isnan(c).any():
+        return _resample_ohlc_pandas(df, tf_minutes)
+    step = tf_minutes * 60_000_000_000
+    ns = idx.as_unit("ns").asi8
+    origin = idx[0].normalize().as_unit("ns").value
+    bins = (ns - origin) // step
+    starts = np.flatnonzero(np.r_[True, bins[1:] != bins[:-1]])
+    ends = np.r_[starts[1:], len(ns)] - 1
+    labels = origin + bins[starts] * step
+    out_idx = (
+        pd.DatetimeIndex(labels.view("datetime64[ns]"))
+        .tz_localize("UTC")
+        .tz_convert(idx.tz)
+        .as_unit(idx.unit)
+    )
+    out_idx.name = idx.name
+    return pd.DataFrame(
+        {
+            "open": o[starts],
+            "high": np.maximum.reduceat(h, starts),
+            "low": np.minimum.reduceat(l, starts),
+            "close": c[ends],
+        },
+        index=out_idx,
+    )
 
 
 class ICTMultiTimeframeStrategy(BaseStrategy):
@@ -271,7 +326,7 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
             best["partial_targets"] = []
             return best, ""
 
-        if len(ctx.history_df) < 25:
+        if history_len(ctx) < 25:
             default_tp = (
                 fill_price + (actual_risk_pts * self.reward_risk_ratio)
                 if direction == "LONG"
@@ -324,9 +379,7 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
         if sub.empty:
             return None
         if tf_minutes > 1:
-            sub = sub.resample(f"{tf_minutes}min", closed="left", label="left").agg(
-                {"open": "first", "high": "max", "low": "min", "close": "last"}
-            ).dropna()
+            sub = resample_ohlc_left(sub, tf_minutes)
             sub = sub[(sub.index + tf - pd.Timedelta(minutes=1)) < ctx.timestamp]
         else:
             sub = sub[sub.index < ctx.timestamp][["open", "high", "low", "close"]]
@@ -428,12 +481,12 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
 
         # MODEL 1: 5m Trend Continuation
         fvg_type_needed = "BISI" if direction == "LONG" else "SIBI"
-        pullback_bars = ctx.history_df.iloc[-6:]
+        pullback_bars = history_tail(ctx, 6)
         pullback_low_min = float(pullback_bars["low"].min())
         pullback_high_max = float(pullback_bars["high"].max())
         price = ctx.close
         max_fvg_dist = self.stop_loss_points * 1.5
-        is_short_synthetic = len(ctx.history_df) < 25
+        is_short_synthetic = history_len(ctx) < 25
 
         touched_5m_fvgs: List[FairValueGap] = []
         fvg_5m_strs: List[str] = []
@@ -630,7 +683,7 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
                     )
 
         swing_slice = 4
-        pullback_bars = ctx.history_df.iloc[-lookback_bars:]
+        pullback_bars = history_tail(ctx, lookback_bars)
         if direction == "LONG":
             anchor_price = float(pullback_bars["low"].min())
             anchor_time = pullback_bars["low"].idxmin()
@@ -649,7 +702,7 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
 
             dist = (price - anchor_price) + eff_buf
             anchor_str = f"below {anchor_time.strftime('%H:%M')} low @ {anchor_price:.2f}"
-            if max_valid_sl is not None and dist > max_valid_sl and len(ctx.history_df) >= 25:
+            if max_valid_sl is not None and dist > max_valid_sl and history_len(ctx) >= 25:
                 return None, float(dist), anchor_str
             return float(max(min_sl, dist)), float(dist), anchor_str
         else:
@@ -670,7 +723,7 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
 
             dist = (anchor_price - price) + buffer_pts
             anchor_str = f"above {anchor_time.strftime('%H:%M')} high @ {anchor_price:.2f}"
-            if max_valid_sl is not None and dist > max_valid_sl and len(ctx.history_df) >= 25:
+            if max_valid_sl is not None and dist > max_valid_sl and history_len(ctx) >= 25:
                 return None, float(dist), anchor_str
             return float(max(min_sl, dist)), float(dist), anchor_str
 
@@ -865,7 +918,7 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
                     and has_dir_htf_smt
             )
 
-            is_synthetic_short_df = len(ctx.history_df) < 25
+            is_synthetic_short_df = history_len(ctx) < 25
             dir_exhaustion = ctx.liquidity_taken_by_dir.get(direction, ctx.liquidity_taken_level)
             dir_taken_pools = ctx.session_taken_by_dir.get(direction, ctx.session_taken_pools)
             has_dir_intraday_smt = intraday_bull_smt if direction == "LONG" else intraday_bear_smt
