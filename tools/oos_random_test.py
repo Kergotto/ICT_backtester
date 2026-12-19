@@ -50,7 +50,10 @@ if str(ROOT) not in sys.path:
 
 from tools.oos_run import CALIBRATION, CHUNKS, CONFIG_PATH, DATA_END, OUT_DIR, load_trades  # noqa: E402
 
-FIXED_STOP_VARIANTS = ("pure", "exp_fixed_sl", "exp_single_tp")
+FIXED_STOP_VARIANTS = ("pure", "exp_fixed_sl", "exp_single_tp", "exp_vol_scaled")
+# Variants of the first 5-year run (v1.1-frozen), in the order they draw from the random stream.
+# Variants added later draw after them, so the first run's p-values stay exactly reproducible.
+FIRST_RUN_VARIANTS = ("pure", "exp_fixed_sl", "exp_single_tp", "allow_grade_b", "grade_a_only")
 MAX_BLOCK_ELEMS = 6_000_000
 
 
@@ -248,7 +251,8 @@ def main() -> None:
     print(f"{'STRATEGY NAME':<34} | {'SYM':<5} | {'TRADES':>6} | {'AVG R':>6} | {'RANDOM AVG R':>12} | "
           f"{'RANDOM 95% RANGE':>17} | {'BEAT BY':>7} | {'p-value':>8}")
     print("-" * 118)
-    for key in VARIANT_KEYS:
+    order = list(FIRST_RUN_VARIANTS) + [k for k in VARIANT_KEYS if k not in FIRST_RUN_VARIANTS]
+    for key in order:
         strat = build_strategy(cfg, key, "ES")
         exp = strat.experience_config
         skip_days = (fomc if exp.enable_fomc_day_filter else set()) | (holidays if exp.enable_bank_holiday_filter else set())

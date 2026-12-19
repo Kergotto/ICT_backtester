@@ -61,6 +61,8 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
         front_run_ticks: int = 0,
         max_trades_per_day: int = 1,
         single_tp_min_rr: Optional[float] = None,
+        vol_scaling_days: Optional[int] = None,
+        vol_reference_range: Optional[float] = None,
         shared_daily_trade_dates: Optional[Dict[Any, Any]] = None,
         experience_config: Optional[ExperienceConfig] = None,
         trailing_stop_manager: Any = _UNSET_TRAILING_MANAGER,
@@ -92,11 +94,32 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
         )
         self.shared_daily_trade_dates = shared_daily_trade_dates
 
+        # Volatility scaling (None = off). Every fixed point value of the strategy (base stop and
+        # everything derived from it, the stop cap, the minimum stop, the exhaustion leg, the ATH
+        # distance) is multiplied by point_scale = typical first-hour range of the previous
+        # `vol_scaling_days` sessions (ctx.typical_first_hour_range, from the engine) / the
+        # typical range of the month the values were tuned in (`vol_reference_range`, points).
+        # Off: point_scale stays exactly 1.0 and nothing changes.
+        self.typical_first_hour_range_days: Optional[int] = (
+            None if vol_scaling_days is None else int(vol_scaling_days)
+        )
+        if self.typical_first_hour_range_days is not None:
+            if self.typical_first_hour_range_days < 1:
+                raise ValueError("vol_scaling_days must be >= 1")
+            if vol_reference_range is None or float(vol_reference_range) <= 0:
+                raise ValueError("vol_scaling_days needs a positive vol_reference_range")
+        self.vol_reference_range: Optional[float] = (
+            None if vol_reference_range is None else float(vol_reference_range)
+        )
+        self._base_stop_loss_points: float = self.stop_loss_points
+        self.point_scale: float = 1.0
+
         # Layer 2: Discretionary Experience Layer
         self.experience_config: ExperienceConfig = (
             experience_config if experience_config is not None else ExperienceConfig.full()
         )
         self.experience: ICTExperienceLayer = ICTExperienceLayer(self.experience_config)
+        self.experience.point_scale = self.point_scale
 
         # Layer 3: Pluggable Trailing Stop Manager
         if trailing_stop_manager is _UNSET_TRAILING_MANAGER:
@@ -567,7 +590,7 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
     ) -> Tuple[Optional[float], float, str]:
         price = ctx.close
         buffer_pts = 2 * tick_size  # 0.50 pt buffer on ES/NQ
-        min_sl = 2.0 if ctx.symbol == "ES" else 8.0
+        min_sl = (2.0 if ctx.symbol == "ES" else 8.0) * self.point_scale
 
         sl_params = self.experience.get_stop_loss_parameters(
             symbol=ctx.symbol,
@@ -695,12 +718,26 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
             num_partials=num_partials,
         )
 
+    def apply_point_scale(self, typical_range: Optional[float]) -> float:
+        """Set today's point scale from the typical first-hour range (1.0 while it is unknown)."""
+        if self.typical_first_hour_range_days is None or not typical_range or typical_range <= 0:
+            scale = 1.0
+        else:
+            scale = float(typical_range) / float(self.vol_reference_range)
+        self.point_scale = scale
+        self.stop_loss_points = self._base_stop_loss_points * scale
+        self.experience.point_scale = scale
+        return scale
+
     def on_bar(
         self,
         ctx: BarContext,
         broker: SimulatedBroker,
         portfolio: Portfolio,
     ) -> None:
+        if self.typical_first_hour_range_days is not None:
+            self.apply_point_scale(ctx.typical_first_hour_range)
+
         if portfolio.has_open_position(ctx.symbol):
             self._manage_open_position(ctx, broker, portfolio)
             return
@@ -907,7 +944,7 @@ class ICTMultiTimeframeStrategy(BaseStrategy):
                 retrace_pts=retrace_pts,
             )
             if raw_sl_dist is None:
-                eff_max_sl = max(self.stop_loss_points * 1.6, 102.0) if (ctx.symbol == "NQ" and retrace_pts >= 3) else (
+                eff_max_sl = max(self.stop_loss_points * 1.6, 102.0 * self.point_scale) if (ctx.symbol == "NQ" and retrace_pts >= 3) else (
                             self.stop_loss_points * 1.6)
                 self._log_diagnostic(
                     date_str,

@@ -44,12 +44,16 @@ _EXPERIENCE_SWITCHES = _EXPERIENCE_FIELDS - set(_CALENDAR_TO_EXPERIENCE.values()
 
 # ICTMultiTimeframeStrategy arguments the config may set. The rest are wired by the builders
 # (stop_loss_points from [symbols], shared_daily_trade_dates by the cross-index runner).
-_STRATEGY_WIRED = {"self", "stop_loss_points", "shared_daily_trade_dates", "experience_config", "trailing_stop_manager"}
+_STRATEGY_WIRED = {
+    "self", "stop_loss_points", "vol_reference_range", "shared_daily_trade_dates", "experience_config",
+    "trailing_stop_manager",
+}
 _STRATEGY_KEYS = set(inspect.signature(ICTMultiTimeframeStrategy.__init__).parameters) - _STRATEGY_WIRED
 _VARIANT_OWN_KEYS = {"name", "description", "experience", "experience_overrides"}
 
 _ENGINE_KEYS = {"initial_capital", "commission_per_contract", "slippage_ticks", "swing_confirmation_bars"}
 _SYMBOL_KEYS = {"default_sl_points", "bad_tick_range"}
+_SYMBOL_OPTIONAL_KEYS = {"first_hour_reference_range"}
 _RUN_KEYS = {"use_databento_5y", "start_date", "end_date", "run_ablation_comparison", "print_news_tracking"}
 _AUDIT_KEYS = {"mode", "focus_dates", "non_focus_dates"}
 _TOP_KEYS = {"run", "audit", "engine", "symbols", "calendar", "experience", "strategy", "variants", "baselines"}
@@ -57,7 +61,7 @@ _BUY_HOLD_KEYS = {"quantity"}
 _RANDOM_KEYS = {"tp_multiple", "entry_probability", "quantity", "seed"}
 
 # Variants main.py and the golden snapshot expect, in run order.
-VARIANT_KEYS = ("pure", "exp_fixed_sl", "exp_single_tp", "allow_grade_b", "grade_a_only")
+VARIANT_KEYS = ("pure", "exp_fixed_sl", "exp_single_tp", "exp_vol_scaled", "allow_grade_b", "grade_a_only")
 
 
 class ConfigError(ValueError):
@@ -68,6 +72,9 @@ class ConfigError(ValueError):
 class SymbolSettings:
     default_sl_points: float
     bad_tick_range: float
+    # Typical NY first-hour range (points) of the month the strategy's point values were tuned
+    # in; the reference for volatility scaling (variants with vol_scaling_days). None = not set.
+    first_hour_reference_range: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -155,6 +162,10 @@ def _check_strategy(table: Mapping[str, Any], where: str) -> None:
         v = table["single_tp_min_rr"]
         if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
             raise ConfigError(f"[{where}] single_tp_min_rr must be a positive number of R")
+    if "vol_scaling_days" in table:
+        v = table["vol_scaling_days"]
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+            raise ConfigError(f"[{where}] vol_scaling_days must be a whole number of sessions (>= 1)")
     for k in ("entry_start_time", "entry_end_time"):
         if k in table and not isinstance(table[k], time):
             raise ConfigError(f"[{where}] {k} must be a TOML time such as 09:40:00 (no quotes)")
@@ -192,8 +203,16 @@ def load_config(path: Optional[Path | str] = None) -> RunConfig:
     symbols: Dict[str, SymbolSettings] = {}
     for sym in SYMBOLS:
         tbl = _table(symbols_raw, sym, f"symbols.{sym}")
-        _check_keys(tbl, _SYMBOL_KEYS, f"symbols.{sym}", required=True)
-        symbols[sym] = SymbolSettings(float(tbl["default_sl_points"]), float(tbl["bad_tick_range"]))
+        _check_keys(tbl, _SYMBOL_KEYS | _SYMBOL_OPTIONAL_KEYS, f"symbols.{sym}")
+        missing_sym = sorted(_SYMBOL_KEYS - set(tbl))
+        if missing_sym:
+            raise ConfigError(f"[symbols.{sym}] missing key(s): {', '.join(missing_sym)}")
+        ref = tbl.get("first_hour_reference_range")
+        if ref is not None and (isinstance(ref, bool) or not isinstance(ref, (int, float)) or ref <= 0):
+            raise ConfigError(f"[symbols.{sym}] first_hour_reference_range must be a positive number")
+        symbols[sym] = SymbolSettings(
+            float(tbl["default_sl_points"]), float(tbl["bad_tick_range"]), None if ref is None else float(ref)
+        )
 
     calendar = _check_calendar(_table(data, "calendar"), "calendar")
 
@@ -224,6 +243,12 @@ def load_config(path: Optional[Path | str] = None) -> RunConfig:
         exp_over.update(_check_calendar(cal_over, f"{where}.experience_overrides"))
         strat_over = {k: v for k, v in tbl.items() if k not in _VARIANT_OWN_KEYS}
         _check_strategy(strat_over, where)
+        if strat_over.get("vol_scaling_days") is not None:
+            no_ref = [s for s in SYMBOLS if symbols[s].first_hour_reference_range is None]
+            if no_ref:
+                raise ConfigError(
+                    f"[{where}] vol_scaling_days needs first_hour_reference_range in [symbols.{no_ref[0]}]"
+                )
         variants[key] = Variant(
             key, str(tbl["name"]), base, strat_over, exp_over, str(tbl.get("description", ""))
         )
@@ -283,6 +308,7 @@ def build_strategy(
     kwargs: Dict[str, Any] = {**cfg.strategy, **variant.strategy_overrides}
     strat = ICTMultiTimeframeStrategy(
         stop_loss_points=cfg.symbols[symbol].default_sl_points,
+        vol_reference_range=cfg.symbols[symbol].first_hour_reference_range,
         shared_daily_trade_dates=shared_daily_trade_dates,
         experience_config=build_experience_config(cfg, variant_key),
         **kwargs,

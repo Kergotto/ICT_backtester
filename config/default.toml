@@ -43,10 +43,12 @@ swing_confirmation_bars = 2
 [symbols.ES]
 default_sl_points = 5.5                 # fallback SL; also the random-entry baseline's SL
 bad_tick_range = 40.0                   # drop 1m bars whose high-low range is >= this
+first_hour_reference_range = 30.62      # median 09:30-10:30 range, Sep 29 - Oct 30 2026 (vol scaling)
 
 [symbols.NQ]
 default_sl_points = 42.0
 bad_tick_range = 150.0
+first_hour_reference_range = 212.62
 
 # Calendar stand-asides (whole day, no new entries). Applied to the variants with
 # experience = "full"; the Pure Layer 1 variant stays unfiltered.
@@ -122,6 +124,17 @@ min_grade = "A"
 enable_partials = true                  # keeps the partial plan so its TP1 is known
 enable_trailing_sl = false
 single_tp_min_rr = 1.1                  # added 2026-12-18 by the user's decision, before the 5-year run
+
+[variants.exp_vol_scaled]
+# Added 2026-12-18 by the user's decision, after the 5-year run of v1.1-frozen (an experiment,
+# decided before it was run): Exp (Fixed SL) with every fixed point value scaled to the market.
+name = "ICT_Strategy+Exp (Vol-Scaled)"
+description = "Same as Exp (Fixed SL), but every point value (stop and stop cap, min stop, big-leg limit, ATH distance) x (median 09:30-10:30 range of the previous {vol_scaling_days} sessions / Sep 29-Oct 30 2026's: ES 30.62, NQ 212.62)."
+experience = "full"
+min_grade = "A"
+enable_partials = true
+enable_trailing_sl = false
+vol_scaling_days = 60                   # look-back of the typical first-hour range (sessions)
 
 [variants.allow_grade_b]
 name = "ICT_Strategy (Allow Grade B)"

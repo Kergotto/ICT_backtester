@@ -49,7 +49,7 @@ def test_default_config_matches_the_golden_baseline_settings():
     assert cfg.symbols["NQ"].default_sl_points == 42.0 and cfg.symbols["NQ"].bad_tick_range == 150.0
 
     expected_grades = {"pure": ("B", False, False), "exp_fixed_sl": ("A", True, False),
-                       "exp_single_tp": ("A", True, False),
+                       "exp_single_tp": ("A", True, False), "exp_vol_scaled": ("A", True, False),
                        "allow_grade_b": ("B", True, True), "grade_a_only": ("A", True, True)}
     for key in VARIANT_KEYS:
         for sym, sl in (("ES", 5.5), ("NQ", 42.0)):
@@ -62,14 +62,17 @@ def test_default_config_matches_the_golden_baseline_settings():
             assert (s.sl_mode, s.require_killzone, s.max_trades_per_day) == ("tight_1m", True, 1)
             assert (s.entry_start_time, s.entry_end_time) == (time(9, 40), time(10, 30))
             assert s.single_tp_min_rr == (1.1 if key == "exp_single_tp" else None)
+            assert s.typical_first_hour_range_days == (60 if key == "exp_vol_scaled" else None)
+            assert s.vol_reference_range == {"ES": 30.62, "NQ": 212.62}[sym]
+            assert s.point_scale == 1.0
 
     assert build_strategy(cfg, "pure", "ES").experience_config == ExperienceConfig.pure_strategy()
-    for key in ("exp_fixed_sl", "exp_single_tp", "allow_grade_b", "grade_a_only"):
+    for key in ("exp_fixed_sl", "exp_single_tp", "exp_vol_scaled", "allow_grade_b", "grade_a_only"):
         assert build_strategy(cfg, key, "NQ").experience_config == ExperienceConfig.full()
 
     names = [cfg.variants[k].name for k in VARIANT_KEYS]
     assert names == ["ICT_PureStrategy (Fixed SL)", "ICT_Strategy+Exp (Fixed SL)",
-                     "ICT_Strategy+Exp (Single TP1)",
+                     "ICT_Strategy+Exp (Single TP1)", "ICT_Strategy+Exp (Vol-Scaled)",
                      "ICT_Strategy (Allow Grade B)", "ICT_Strategy (Grade A/A+ Only)"]
 
 
@@ -90,6 +93,7 @@ def test_variant_legend_names_every_row_with_real_values():
     assert "5% chance per bar, seed 42" in legend["RandomEntryBaseline"]
     assert "between 1.65R and 3.85R" in legend["ICT_PureStrategy (Fixed SL)"]
     assert "under 1.1R" in legend["ICT_Strategy+Exp (Single TP1)"]
+    assert "previous 60 sessions" in legend["ICT_Strategy+Exp (Vol-Scaled)"]
     assert all("{" not in d and d != "(no description)" for d in legend.values())
 
 

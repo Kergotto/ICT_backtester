@@ -102,6 +102,9 @@ class ICTExperienceLayer:
 
     def __init__(self, config: Optional[ExperienceConfig] = None):
         self.config: ExperienceConfig = config if config is not None else ExperienceConfig.full()
+        # Multiplier for the fixed point values below (ATH distance, exhaustion leg, NQ stop cap).
+        # 1.0 unless the strategy's volatility scaling is on (ICTMultiTimeframeStrategy.apply_point_scale).
+        self.point_scale: float = 1.0
 
     @staticmethod
     def target_priority_rank(target_type: str) -> int:
@@ -295,7 +298,7 @@ class ICTExperienceLayer:
             if "creation_time" in tp
         )
         has_close_overhead_htf_bsl = any(
-            (float(tp["price"]) - price) <= (15.0 if ctx.symbol == "ES" else 120.0)
+            (float(tp["price"]) - price) <= (15.0 if ctx.symbol == "ES" else 120.0) * self.point_scale
             for tp in overhead_htf_bsl_pools
         )
         is_true_ath_overhead = (not has_recent_overhead_htf_bsl) and (not has_close_overhead_htf_bsl)
@@ -442,7 +445,7 @@ class ICTExperienceLayer:
             rth_high = float(rth_df["high"].max()) if not rth_df.empty else price
             rth_low = float(rth_df["low"].min()) if not rth_df.empty else price
             rth_range = rth_high - rth_low
-            max_exhaustion_leg_pts = 18.0 if ctx.symbol == "ES" else 150.0
+            max_exhaustion_leg_pts = (18.0 if ctx.symbol == "ES" else 150.0) * self.point_scale
 
             if direction == "SHORT":
                 dist_below_high = rth_high - price
@@ -821,7 +824,7 @@ class ICTExperienceLayer:
             # Allow structural Stop-Losses up to 102.0 pts on NQ whenever backed by a 3-point
             # 5m FVG/EQ or SMT entry model (regardless of whether liquidity exhaustion is LOW, MEDIUM, or HIGH).
             if symbol == "NQ" and retrace_pts >= 3:
-                max_valid_sl: Optional[float] = max(stop_loss_points * 1.6, 102.0)
+                max_valid_sl: Optional[float] = max(stop_loss_points * 1.6, 102.0 * self.point_scale)
             else:
                 max_valid_sl = stop_loss_points * 1.6
 

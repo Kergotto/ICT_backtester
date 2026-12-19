@@ -35,6 +35,7 @@ from domain.smt import (
 from engine.session_engine import extract_session_liquidity
 from engine.portfolio import Portfolio, TradeRecord
 from engine.broker import SimulatedBroker
+from engine.session_stats import per_bar_typical_range
 
 
 _UNIT_TO_NS_MULT: Dict[str, int] = {
@@ -306,6 +307,10 @@ class BarContext:
     liquidity_taken_by_dir: Dict[str, str] = field(default_factory=lambda: {"LONG": "LOW", "SHORT": "LOW"})
     session_taken_pools: List[str] = field(default_factory=list)
     session_taken_by_dir: Dict[str, List[str]] = field(default_factory=lambda: {"LONG": [], "SHORT": []})
+    # Median NY first-hour (09:30-10:30) range of the previous N sessions, known before today's
+    # open (engine/session_stats.py). Only filled when the strategy sets
+    # `typical_first_hour_range_days` (the volatility-scaled variant); None otherwise.
+    typical_first_hour_range: Optional[float] = None
 
 
 class _HistoryPrefix:
@@ -2284,6 +2289,22 @@ class BacktestEngine:
         )
         history_sorted = bool(df_primary.index.is_monotonic_increasing)
 
+        # Typical first-hour range per bar, only for strategies that ask for it (zero lookahead:
+        # each day's value comes from earlier days, including the look-back before the run).
+        typical_days = getattr(strategy, "typical_first_hour_range_days", None)
+        typical_by_bar: Optional[np.ndarray] = None
+        if typical_days:
+            hist_1m = getattr(df_primary, "_htf_lookback_df", None)
+            if hist_1m is None:
+                hist_1m = df_primary.attrs.get("htf_lookback_df")
+            typical_by_bar = per_bar_typical_range(df_primary, hist_1m, int(typical_days))
+
+        def _typical_at(idx: int) -> Optional[float]:
+            if typical_by_bar is None:
+                return None
+            val = typical_by_bar[idx]
+            return None if np.isnan(val) else float(val)
+
         # Latest still-unbroken dealing range / Fibonacci range among those created so far.
         # Equivalent to the backward scan "largest k < hi with break > t": bars advance in time,
         # so a range that is broken stays broken and can be dropped for good.
@@ -2364,6 +2385,7 @@ class BacktestEngine:
                         confirmed_swings=vis_swings_1m,
                         recent_fvgs_all=recent_fvgs_1m_all,
                         structure_events_1m=vis_struct_1m,
+                        typical_first_hour_range=_typical_at(i),
                     )
                     t_ctx_build_s += pytime.perf_counter() - _tc
 
@@ -2697,6 +2719,7 @@ class BacktestEngine:
                 liquidity_taken_by_dir=liq_taken_by_dir,
                 session_taken_pools=taken_since_open,
                 session_taken_by_dir=session_taken_by_dir,
+                typical_first_hour_range=_typical_at(i),
             )
             t_ctx_build_s += pytime.perf_counter() - _tc
             bars_full_ctx += 1

@@ -3,6 +3,7 @@
 """Out-of-sample run of the frozen rules (Stage 3, step 5).
 
     python tools/oos_run.py all                 # every chunk, resumable, then a summary
+    python tools/oos_run.py all --jobs 3        # same, 3 chunks at a time (identical results)
     python tools/oos_run.py summary             # summary of the chunks already done
     python tools/oos_run.py chunk --start 2023-01-01 --keep-until 2024-01-01 --out data/oos/chunk_2023.json
 
@@ -41,7 +42,10 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-FREEZE_TAG = "v1.1-frozen"
+# Tag new runs must match. Chunk files record the tag they ran under (the first 5-year run:
+# v1.1-frozen; v1.2-frozen adds the Vol-Scaled variant and leaves the others byte-identical,
+# which every subset run re-checks by re-running Exp (Fixed SL), see load_trades()).
+FREEZE_TAG = "v1.2-frozen"
 RULE_PATHS = ["strategies", "engine", "domain", "core", "config", "run_config.py"]
 OUT_DIR = ROOT / "data" / "oos"
 CONFIG_PATH = ROOT / "config" / "default.toml"
@@ -95,6 +99,84 @@ def peak_memory_mb() -> float:
     return pmc.PeakWorkingSetSize / 2**20
 
 
+# Memory one chunk process needs at its peak (measured: 1.4-2.0 GB per calendar year), plus margin.
+CHUNK_MEMORY_MB = 2300
+
+
+def available_memory_mb() -> float:
+    """Free physical memory (Windows); NaN elsewhere."""
+    if os.name != "nt":
+        return float("nan")
+
+    class MS(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
+            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    ms = MS()
+    ms.dwLength = ctypes.sizeof(MS)
+    if not ctypes.WinDLL("kernel32").GlobalMemoryStatusEx(ctypes.byref(ms)):
+        return float("nan")
+    return ms.ullAvailPhys / 2**20
+
+
+def safe_jobs(requested: int) -> int:
+    """Cap parallel chunk processes by free RAM, so the machine never starts swapping."""
+    requested = max(1, int(requested))
+    free = available_memory_mb()
+    if math.isnan(free):
+        return requested
+    fits = max(1, int(free // CHUNK_MEMORY_MB))
+    if fits < requested:
+        print(f"Only {free / 1024:.1f} GB RAM free: running {fits} chunk(s) at a time instead of {requested}.",
+              flush=True)
+    return min(requested, fits)
+
+
+def run_chunk_processes(jobs: List[tuple], n_jobs: int) -> None:
+    """Run chunk subprocesses, up to n_jobs at a time.
+
+    jobs: (label, cmd, log_path). Each chunk is its own process with its own data load,
+    engine and RNG, exactly as in the sequential run, so running several at once cannot
+    change any trade. Only the order the chunks finish in differs.
+    """
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    pending = list(jobs)
+    running: List[tuple] = []
+    failed: List[str] = []
+    t0 = time.time()
+    while pending or running:
+        while pending and len(running) < n_jobs and not failed:
+            label, cmd, log = pending.pop(0)
+            fh = open(log, "a", encoding="utf-8")
+            print(f"Chunk {label}: running (log {log.name})", flush=True)
+            running.append((label, subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=fh,
+                                                    stderr=subprocess.STDOUT), fh, log))
+        if failed:
+            pending.clear()
+        for item in list(running):
+            label, proc, fh, log = item
+            rc = proc.poll()
+            if rc is None:
+                continue
+            fh.close()
+            running.remove(item)
+            lines = log.read_text(encoding="utf-8").strip().splitlines()
+            if rc != 0:
+                failed.append(f"Chunk {label} failed (exit {rc}); see {log}")
+                print("   " + failed[-1], flush=True)
+            else:
+                print(f"   {lines[-1] if lines else 'done'}  [{time.time() - t0:.0f} s since start]", flush=True)
+        if running:
+            time.sleep(2)
+    if failed:
+        raise SystemExit("\n".join(failed))
+
+
 def _jsonable(v: Any) -> bool:
     return v is None or isinstance(v, (str, bool, int)) or (isinstance(v, float) and math.isfinite(v))
 
@@ -129,7 +211,8 @@ def trade_to_dict(t: Any, variant: str, variant_name: str) -> Dict[str, Any]:
     }
 
 
-def run_chunk(start: str, keep_until: str, out: Path, allow_dirty: bool = False) -> None:
+def run_chunk(start: str, keep_until: str, out: Path, allow_dirty: bool = False,
+              variants: Optional[List[str]] = None) -> None:
     import pandas as pd
 
     import main as m
@@ -152,8 +235,12 @@ def run_chunk(start: str, keep_until: str, out: Path, allow_dirty: bool = False)
     print(f"   NQ {df_nq.index[0]} -> {df_nq.index[-1]} ({len(df_nq)} bars)", flush=True)
     engines = {sym: build_engine(cfg, sym) for sym in ("ES", "NQ")}
 
+    keys = list(variants) if variants else list(VARIANT_KEYS)
+    unknown = [k for k in keys if k not in VARIANT_KEYS]
+    if unknown:
+        raise SystemExit(f"Unknown variant(s): {', '.join(unknown)}")
     results: Dict[str, List[Any]] = {}
-    for key in VARIANT_KEYS:
+    for key in keys:
         tv = time.perf_counter()
         if key == "pure":
             r_es = engines["ES"].run(df_es, strategy=build_strategy(cfg, key, "ES"), df_secondary=df_nq, precompute_domain=True)
@@ -187,6 +274,7 @@ def run_chunk(start: str, keep_until: str, out: Path, allow_dirty: bool = False)
         "seconds": round(time.perf_counter() - t0, 1),
         "peak_memory_mb": round(peak_memory_mb(), 1),
         "trades_outside_chunk_dropped": dropped,
+        "variants": keys,
         "trades": trades,
     }
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -196,19 +284,47 @@ def run_chunk(start: str, keep_until: str, out: Path, allow_dirty: bool = False)
     print(f"Saved {len(trades)} trades to {out} ({payload['seconds']} s, peak {payload['peak_memory_mb']} MB)", flush=True)
 
 
-def chunk_path(start: str) -> Path:
+def chunk_path(start: str, variants: Optional[List[str]] = None) -> Path:
+    """The full run's file, or a subset run's file (`chunk_<start>__<v1>+<v2>.json`)."""
+    if variants:
+        return OUT_DIR / f"chunk_{start}__{'+'.join(variants)}.json"
     return OUT_DIR / f"chunk_{start}.json"
+
+
+# Variants that a subset run re-ran although the full run already has them, with whether the
+# re-run reproduced the full run's trades exactly (filled by load_trades, printed by summary).
+REPRODUCED: Dict[str, List[bool]] = {}
+
+
+def _trade_sig(t: Dict[str, Any]) -> tuple:
+    return (t["symbol"], t["entry_time"], t["exit_time"], t["exit_reason"], round(t["r_multiple"], 9), round(t["net_pnl"], 6))
 
 
 def load_trades(include_calibration: bool = False) -> List[Dict[str, Any]]:
     import pandas as pd
 
     rows: List[Dict[str, Any]] = []
+    REPRODUCED.clear()
     for start, _ in CHUNKS:
-        p = chunk_path(start)
-        if not p.exists():
-            continue
-        for t in json.loads(p.read_text(encoding="utf-8"))["trades"]:
+        chunk_trades: List[Dict[str, Any]] = []
+        full = chunk_path(start)
+        have: set = set()
+        if full.exists():
+            chunk_trades = json.loads(full.read_text(encoding="utf-8"))["trades"]
+            have = {t["variant"] for t in chunk_trades}
+        for extra in sorted(OUT_DIR.glob(f"chunk_{start}__*.json")):
+            payload = json.loads(extra.read_text(encoding="utf-8"))
+            for key in payload.get("variants", []):
+                new = [t for t in payload["trades"] if t["variant"] == key]
+                if key in have:
+                    old = [t for t in chunk_trades if t["variant"] == key]
+                    REPRODUCED.setdefault(key, []).append(
+                        sorted(map(_trade_sig, old)) == sorted(map(_trade_sig, new))
+                    )
+                else:
+                    chunk_trades.extend(new)
+                    have.add(key)
+        for t in chunk_trades:
             day = pd.Timestamp(t["entry_time"]).strftime("%Y-%m-%d")
             t["calibration"] = CALIBRATION[0] <= day <= CALIBRATION[1]
             if include_calibration or not t["calibration"]:
@@ -275,9 +391,16 @@ def summary() -> None:
     done = [s for s, _ in CHUNKS if chunk_path(s).exists()]
     print(f"Chunks done: {len(done)}/{len(CHUNKS)} ({', '.join(done)})")
     for s in done:
-        p = json.loads(chunk_path(s).read_text(encoding="utf-8"))
-        print(f"   {s}: {p['seconds']} s, peak {p['peak_memory_mb']} MB, rules match {p['freeze_tag']}: {p['rules_match_freeze']}")
+        files = [chunk_path(s)] + sorted(OUT_DIR.glob(f"chunk_{s}__*.json"))
+        for f in files:
+            p = json.loads(f.read_text(encoding="utf-8"))
+            what = "all variants" if f == chunk_path(s) else ", ".join(p.get("variants", []))
+            print(f"   {s} ({what}): {p['seconds']} s, peak {p['peak_memory_mb']} MB, "
+                  f"rules match {p['freeze_tag']}: {p['rules_match_freeze']}")
     trades = load_trades()
+    for key, ok in REPRODUCED.items():
+        print(f"Re-run of {key} under the newer tag reproduces the first run trade for trade: "
+              f"{all(ok)} ({sum(ok)}/{len(ok)} chunks)")
     eod = [t for t in trades if t["exit_reason"] == "END_OF_DATA"]
     print(f"Out-of-sample trades {CHUNKS[0][0]} -> {CHUNKS[-1][1]} (calibration month {CALIBRATION[0]} - {CALIBRATION[1]} "
           f"excluded): {len(trades)}; END_OF_DATA exits: {len(eod)}")
@@ -318,27 +441,27 @@ def summary() -> None:
     print("           Every trade risks a fixed ~$1,000, so PnL adds up across the yearly chunks.")
 
 
-def run_all(allow_dirty: bool = False) -> None:
+def run_all(allow_dirty: bool = False, variants: Optional[List[str]] = None, n_jobs: int = 1) -> None:
     if not rules_match_freeze() and not allow_dirty:
         raise SystemExit(f"Rule code differs from {FREEZE_TAG}; refusing to run (see RULE_PATHS).")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    jobs = []
     for start, keep_until in CHUNKS:
-        out = chunk_path(start)
+        out = chunk_path(start, variants)
         if out.exists():
             print(f"Chunk {start}: already done, skipped", flush=True)
             continue
-        log = OUT_DIR / f"chunk_{start}.log"
-        print(f"Chunk {start} -> {keep_until}: running (log {log.name})", flush=True)
+        log = out.with_suffix(".log")
+        log.write_text("", encoding="utf-8")
         cmd = [sys.executable, str(Path(__file__).resolve()), "chunk", "--start", start,
                "--keep-until", keep_until, "--out", str(out)]
+        if variants:
+            cmd += ["--variants", ",".join(variants)]
         if allow_dirty:
             cmd.append("--allow-dirty")
-        with open(log, "w", encoding="utf-8") as fh:
-            rc = subprocess.run(cmd, cwd=ROOT, env=env, stdout=fh, stderr=subprocess.STDOUT).returncode
-        if rc != 0:
-            raise SystemExit(f"Chunk {start} failed (exit {rc}); see {log}")
-        print("   " + log.read_text(encoding="utf-8").strip().splitlines()[-1], flush=True)
+        jobs.append((f"{start} -> {keep_until}", cmd, log))
+    if jobs:
+        run_chunk_processes(jobs, safe_jobs(min(n_jobs, len(jobs))))
     summary()
 
 
@@ -350,14 +473,21 @@ def main() -> None:
     c.add_argument("--keep-until", required=True)
     c.add_argument("--out", required=True)
     c.add_argument("--allow-dirty", action="store_true")
+    c.add_argument("--variants", help="comma-separated variant keys (default: all)")
     a = sub.add_parser("all")
     a.add_argument("--allow-dirty", action="store_true")
+    a.add_argument("--variants", help="comma-separated variant keys; saved to separate files and merged "
+                                      "by summary (default: all variants, the full run)")
+    a.add_argument("--jobs", type=int, default=1,
+                   help="chunks run at the same time (default 1; each needs ~2 GB RAM, capped by free RAM). "
+                        "Results are identical to a sequential run: every chunk is its own process.")
     sub.add_parser("summary")
     args = ap.parse_args()
+    variants = [v.strip() for v in args.variants.split(",") if v.strip()] if getattr(args, "variants", None) else None
     if args.cmd == "chunk":
-        run_chunk(args.start, args.keep_until, Path(args.out), args.allow_dirty)
+        run_chunk(args.start, args.keep_until, Path(args.out), args.allow_dirty, variants)
     elif args.cmd == "all":
-        run_all(args.allow_dirty)
+        run_all(args.allow_dirty, variants, args.jobs)
     else:
         summary()
 

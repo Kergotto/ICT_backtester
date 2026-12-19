@@ -392,6 +392,10 @@ def run_backtest_suite(es_path: Path, nq_path: Path) -> None:
         es_results.append(r_es_st)
         nq_results.append(r_nq_st)
 
+        r_es_vs, _, r_nq_vs, _ = _run_cross_index_pair("exp_vol_scaled")
+        es_results.append(r_es_vs)
+        nq_results.append(r_nq_vs)
+
     r_es_b, _, r_nq_b, _ = _run_cross_index_pair("allow_grade_b")
     es_results.append(r_es_b)
     nq_results.append(r_nq_b)
