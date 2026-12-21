@@ -300,7 +300,8 @@ def main() -> None:
             row = {
                 "variant": key, "name": cfg.variants[key].name, "symbol": sym, "trades": counts[sym],
                 "avg_r": obs, "random_avg_r": float(rand_avg.mean()), "random_2_5": float(lo),
-                "random_97_5": float(hi), "p_value": p, "fixed_stop_match": key in FIXED_STOP_VARIANTS,
+                "random_97_5": float(hi), "random_sd": float(rand_avg.std(ddof=1)),
+                "p_value": p, "fixed_stop_match": key in FIXED_STOP_VARIANTS,
             }
             report.append(row)
             print(f"{row['name']:<34} | {sym:<5} | {counts[sym]:>6} | {obs:>+5.2f}R | {row['random_avg_r']:>+11.3f}R | "
