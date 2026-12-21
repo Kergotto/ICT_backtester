@@ -222,7 +222,12 @@ def main() -> None:
     ap.add_argument("--runs", type=int, default=10_000)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--self-check", action="store_true")
+    ap.add_argument("--dump-dist", metavar="DIR",
+                    help="also save every random run's average R per row as DIR/<variant>_<symbol>.csv")
     args = ap.parse_args()
+    dump_dir = Path(args.dump_dist) if args.dump_dist else None
+    if dump_dir:
+        dump_dir.mkdir(parents=True, exist_ok=True)
 
     from run_config import VARIANT_KEYS, build_strategy, load_config
     from strategies.news_calendar import load_bank_holidays, load_fomc_statement_dates
@@ -304,6 +309,9 @@ def main() -> None:
                 "p_value": p, "fixed_stop_match": key in FIXED_STOP_VARIANTS,
             }
             report.append(row)
+            if dump_dir:
+                (dump_dir / f"{key}_{sym.replace('+', '_')}.csv").write_text(
+                    "run,avg_r\n" + "".join(f"{i},{v:.10f}\n" for i, v in enumerate(rand_avg)), encoding="utf-8")
             print(f"{row['name']:<34} | {sym:<5} | {counts[sym]:>6} | {obs:>+5.2f}R | {row['random_avg_r']:>+11.3f}R | "
                   f"{f'{lo:+.3f} .. {hi:+.3f}':>17} | {obs - row['random_avg_r']:>+6.2f}R | {p:>8.4f}")
         print("-" * 118)
