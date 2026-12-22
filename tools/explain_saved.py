@@ -6,6 +6,8 @@
     python tools/explain_saved.py result --variant exp_fixed_sl --symbol NQ
     python tools/explain_saved.py trade --variant grade_a_only --date 2022-07-20
     add --facts to print the fact sheet, --prompt to print what a language model would receive
+    add --model to let an online language model write the text (costs money, needs an API key or sign-in);
+        --model sonnet picks another one: opus (default), sonnet, fable, haiku or a full model id
 """
 
 import argparse
@@ -18,7 +20,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from explain.facts import FactSheet, result_facts, trade_facts
-from explain.writer import SYSTEM, explain, user_message
+from explain.online_model import DEFAULT_MODEL, OnlineModel
+from explain.writer import SYSTEM, Explanation, ModelUnavailable, explain, user_message
 from tools.oos_run import OUT_DIR, load_trades, outcome, stop_was_moved
 
 
@@ -43,6 +46,18 @@ def trade_sheets(variant: str, date: str, symbol: str) -> list:
     return [trade_facts(t, outcome(t), stop_was_moved(t)) for t in found]
 
 
+def source_note(e: Explanation, model: OnlineModel) -> str:
+    """One line on who wrote the text and what it cost."""
+    if e.source == "model":
+        who = f"written by {model.calls[-1]['model']}"
+    elif e.unavailable:
+        who = f"written by the template, because the model could not be used: {e.unavailable}"
+    else:
+        who = "written by the template, because every draft of the model broke a rule"
+    cost = "unknown" if model.cost is None else f"about ${model.cost:.3f}"
+    return f"[{who}; drafts rejected: {len(e.rejected)}; cost: {cost}]"
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -54,6 +69,7 @@ def main() -> None:
             p.add_argument("--date", required=True, help="entry day, YYYY-MM-DD (New York)")
         p.add_argument("--facts", action="store_true")
         p.add_argument("--prompt", action="store_true")
+        p.add_argument("--model", nargs="?", const=DEFAULT_MODEL, metavar="NAME")
     args = ap.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -65,7 +81,16 @@ def main() -> None:
         elif args.prompt:
             print(SYSTEM + "\n\n" + user_message(sheet))
         else:
-            print(f"{sheet.title}\n\n{explain(sheet).text}\n")
+            try:
+                model = OnlineModel(args.model) if args.model else None
+            except ModelUnavailable as e:
+                raise SystemExit(str(e))
+            e = explain(sheet, model)
+            print(f"{sheet.title}\n\n{e.text}\n")
+            if model:
+                print(source_note(e, model))
+                for n, problems in enumerate(e.rejected, 1):
+                    print(f"  rejected draft {n}: " + "; ".join(problems))
 
 
 if __name__ == "__main__":

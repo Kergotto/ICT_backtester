@@ -16,6 +16,11 @@ from explain.facts import FactSheet
 
 Model = Callable[[str, str], str]
 
+
+class ModelUnavailable(RuntimeError):
+    """The model cannot be used now (no credential, no connection, limit reached, request declined)."""
+
+
 SYSTEM = f"""You explain backtest results to a trader who knows charts but not statistics.
 
 You get a list of facts. Each has an id, the exact text the reader will see, and its meaning.
@@ -40,11 +45,14 @@ class Explanation:
     text: str
     source: str                                    # "model" or "template"
     rejected: List[List[str]] = field(default_factory=list)   # problems of each rejected model draft
+    unavailable: str = ""                          # why the model could not be used, if it could not
 
 
-def user_message(sheet: FactSheet, issues: Optional[List[str]] = None) -> str:
+def user_message(sheet: FactSheet, issues: Optional[List[str]] = None, draft: Optional[List[str]] = None) -> str:
     msg = json.dumps(sheet.to_dict(), ensure_ascii=False, indent=1)
     if issues:
+        if draft:
+            msg += "\n\nYour previous draft:\n" + json.dumps({"sentences": draft}, ensure_ascii=False, indent=1)
         msg += "\n\nYour previous draft was rejected. Fix these problems and send the whole draft again:\n- "
         msg += "\n- ".join(issues)
     return msg
@@ -108,13 +116,19 @@ def template_draft(sheet: FactSheet) -> List[str]:
 def explain(sheet: FactSheet, model: Optional[Model] = None, attempts: int = 2) -> Explanation:
     """Checked text for the sheet. A model gets `attempts` tries, then the template is used."""
     rejected: List[List[str]] = []
+    unavailable = ""
     if model is not None:
         issues: Optional[List[str]] = None
+        draft: Optional[List[str]] = None
         for _ in range(attempts):
-            reply = model(SYSTEM, user_message(sheet, issues))
+            message = user_message(sheet, issues, draft)
+            draft = None
             try:
-                draft = parse_draft(reply)
+                draft = parse_draft(model(SYSTEM, message))
                 issues = check(draft, sheet)
+            except ModelUnavailable as e:
+                unavailable = str(e)
+                break
             except ValueError as e:
                 issues = [str(e)]
             if not issues:
@@ -124,4 +138,4 @@ def explain(sheet: FactSheet, model: Optional[Model] = None, attempts: int = 2) 
     problems = check(draft, sheet)
     if problems:
         raise RuntimeError(f"the template broke its own rules: {problems}")
-    return Explanation(fill(draft, sheet), "template", rejected)
+    return Explanation(fill(draft, sheet), "template", rejected, unavailable)
