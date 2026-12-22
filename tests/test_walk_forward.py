@@ -4,6 +4,8 @@
 
 import math
 
+import pytest
+
 from run_config import build_strategy, load_config
 from tools import walk_forward as wf
 
@@ -120,3 +122,71 @@ def test_calibration_month_is_out():
 def test_t_stat():
     assert math.isnan(wf.t_stat([1.0]))
     assert abs(wf.t_stat([1.0, 2.0, 3.0]) - 2.0 / (1.0 / math.sqrt(3))) < 1e-12
+
+
+# ---- walk-forward vs frozen, paired (docs/walk_forward_prereg.md)
+
+def _day(day, r, sym="ES"):
+    return {"symbol": sym, "entry_time": f"2024-01-{day:02d}T10:00:00-05:00", "exit_time": f"2024-01-{day:02d}T11:00:00-05:00",
+            "exit_reason": "X", "net_pnl": 100.0 * r, "r_multiple": r}
+
+
+def test_pairs_are_index_days_and_keep_one_sided_days():
+    a = [_day(2, 1.0), _day(3, -1.0), _day(3, 0.5, "NQ")]
+    b = [_day(2, 0.4), _day(4, 2.0)]
+    assert wf.pair_table(a, b).tolist() == [[1.0, 1, 0.4, 1], [-1.0, 1, 0, 0], [0.5, 1, 0, 0], [0, 0, 2.0, 1]]
+    assert wf.pair_table(a, b, by_day=True).tolist() == [[1.0, 1, 0.4, 1], [-0.5, 2, 0, 0], [0, 0, 2.0, 1]]
+    assert wf.pair_counts(a, b) == {"identical": 0, "changed": 1, "only_walk_forward": 2, "only_frozen": 1}
+
+
+def test_paired_difference_is_the_difference_of_the_two_averages():
+    a = [_day(d, 0.1 * d) for d in range(1, 21)]
+    b = [_day(d, 0.05 * d) for d in range(1, 26)]
+    d = wf.paired_difference(a, b, boot=2000)
+    assert abs(d["diff"] - (wf.avg_r(a) - wf.avg_r(b))) < 1e-12
+    assert d["lo"] < d["diff"] < d["hi"]
+    assert d == wf.paired_difference(a, b, boot=2000)      # fixed seed
+
+
+def test_identical_trades_give_an_exact_zero_interval():
+    a = [_day(d, (-1.0) ** d) for d in range(1, 21)]
+    d = wf.paired_difference(a, list(a), boot=500)
+    assert d["diff"] == d["lo"] == d["hi"] == 0.0
+    assert wf.pair_counts(a, a) == {"identical": 20, "changed": 0, "only_walk_forward": 0, "only_frozen": 0}
+
+
+def test_pairing_removes_the_noise_both_sides_share():
+    # The same noisy trades, one side always 0.1R better: the paired interval is exactly 0.1.
+    b = [_day(d, 3.0 if d % 3 == 0 else -1.0) for d in range(1, 29)]
+    a = [_day(d, (3.0 if d % 3 == 0 else -1.0) + 0.1) for d in range(1, 29)]
+    d = wf.paired_difference(a, b, boot=500)
+    assert abs(d["lo"] - 0.1) < 1e-9 and abs(d["hi"] - 0.1) < 1e-9
+
+
+def test_verdicts_follow_the_written_rules():
+    none = "no statistically significant "
+    zero = {"lo": -0.1, "hi": 0.1}
+    assert wf.verdicts(0.2, 0.01, zero) == ("better than matched random entries", none + "difference was found")
+    assert wf.verdicts(0.2, 0.05, zero)[0] == none + "edge was found"
+    assert wf.verdicts(-0.01, 0.01, zero)[0] == none + "edge was found"
+    assert wf.verdicts(0.2, 0.5, {"lo": 0.01, "hi": 0.2})[1] == "re-choosing the numbers helped"
+    assert wf.verdicts(0.2, 0.5, {"lo": -0.2, "hi": -0.01})[1] == "re-choosing the numbers hurt"
+
+
+def test_full_run_and_report_refuse_without_the_design_tag(monkeypatch):
+    monkeypatch.setattr(wf, "PREREG_TAG", "no-such-tag")
+    monkeypatch.setattr(wf, "rules_match_freeze", lambda: True)
+    monkeypatch.setattr(wf, "run_chunk_processes", lambda *a: pytest.fail("must not run"))
+    for call in (wf.run_all, wf.report):
+        with pytest.raises(SystemExit, match="no-such-tag"):
+            call()
+
+
+def test_design_document_names_the_grid_and_the_files():
+    text = (wf.ROOT / "docs" / "walk_forward_prereg.md").read_text(encoding="utf-8")
+    for p, vals in wf.GRID.items():
+        assert f"| `{p}` | {' / '.join(f'{v:.2f}' for v in vals)} |" in text
+    for f in wf.PREREG_FILES[1:]:
+        assert f"`{f}`" in text
+    assert f"at least {wf.MIN_TRAIN_TRADES} trades" in text and wf.PREREG_TAG in text
+    assert f"Holm correction over {wf.EARLIER_TESTS + len(wf.TUNED)} tests" in text

@@ -6,7 +6,8 @@ Question: if the strategy's numbers had been re-chosen once a year, using ONLY t
 before, would the next (unseen) year have done better than the frozen numbers and than
 matched random entries?
 
-Design (docs/project_plan.md section 9.1, written down before any result):
+Design: docs/walk_forward_prereg.md (git tag `walk-forward-prereg`), written before the full run.
+`run` and `report` refuse to work if the design or the code that produces the result differs from it.
 - Variants: Pure (Layer 1) and Exp (Fixed SL) (Layers 1+2), each tuned on its own.
 - Numbers (already in config/default.toml, so no rule code changes), 3 values each, the
   middle value is the frozen one:
@@ -22,7 +23,9 @@ Design (docs/project_plan.md section 9.1, written down before any result):
 - Choice on a training window: highest average R among sets with >= MIN_TRAIN_TRADES trades;
   ties (same average R) -> the set closest to the frozen one; no qualifying set -> frozen.
 - The three test years are joined and compared with the frozen numbers on the same years and
-  with matched random entries (tools/oos_random_test.py method, p-value).
+  with matched random entries (tools/oos_random_test.py method, p-value, Holm over 8 tests).
+- Walk-forward minus frozen is also compared pair by pair (same index, same day) with a bootstrap
+  95% interval. Only test years are printed; training results are used to choose, nothing else.
 - The numbers chosen on all of 2022 - 2026 are the ones for the sealed final holdout (data after
   2026-11-07), to be run once.
 
@@ -41,6 +44,7 @@ import itertools
 import json
 import math
 import statistics as st
+import subprocess
 import sys
 import time
 from dataclasses import replace
@@ -51,6 +55,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools.oos_stats import ALPHA, bootstrap_ci, holm, mde, mean_ci  # noqa: E402
 from tools.oos_run import (  # noqa: E402
     CALIBRATION,
     CHUNKS,
@@ -68,6 +73,12 @@ from tools.oos_run import (  # noqa: E402
 )
 
 OUT_DIR = ROOT / "data" / "oos" / "walk_forward"
+RANDOM_TEST_PATH = ROOT / "data" / "oos" / "random_test.json"
+PREREG_TAG = "walk-forward-prereg"
+PREREG_FILES = ("docs/walk_forward_prereg.md", "tools/walk_forward.py", "tools/oos_run.py",
+                "tools/oos_random_test.py", "tools/oos_stats.py")
+BOOT = 10_000
+EARLIER_TESTS = 6   # ES+NQ tests of the 5-year run, already in the multiple-comparison family
 
 GRID: Dict[str, Tuple[float, ...]] = {
     "min_rr": (1.40, 1.65, 1.90),
@@ -150,6 +161,38 @@ def all_labels(frozen_only: bool = False) -> List[str]:
     return out
 
 
+# ----------------------------------------------------------------------------- pre-registration
+
+def _git(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True)
+
+
+def check_prereg() -> List[str]:
+    """Problems that forbid the full run and the report (empty = fine)."""
+    if _git("rev-parse", "-q", "--verify", f"refs/tags/{PREREG_TAG}").returncode != 0:
+        return [f"tag {PREREG_TAG} does not exist"]
+    if _git("diff", "--quiet", PREREG_TAG, "--", *PREREG_FILES).returncode != 0:
+        return [f"the design or its code differs from tag {PREREG_TAG}: {', '.join(PREREG_FILES)}"]
+    return []
+
+
+def check_chunks() -> List[str]:
+    """Saved chunks that were not made with the frozen rules."""
+    bad = []
+    for start, _ in CHUNKS:
+        p = chunk_path(start)
+        if p.exists():
+            head = json.loads(p.read_text(encoding="utf-8"))
+            if not head.get("rules_match_freeze") or head.get("freeze_tag") != FREEZE_TAG:
+                bad.append(f"{p.name} was not made with the frozen rules ({FREEZE_TAG})")
+    return bad
+
+
+def _refuse(problems: List[str]) -> None:
+    if problems:
+        raise SystemExit("refusing to run:\n  " + "\n  ".join(problems))
+
+
 # ----------------------------------------------------------------------------- running
 
 def chunk_path(start: str) -> Path:
@@ -207,6 +250,8 @@ def run_chunk(start: str, keep_until: str, allow_dirty: bool = False, frozen_onl
 def run_all(allow_dirty: bool = False, n_jobs: int = 1, frozen_only: bool = False) -> None:
     if not rules_match_freeze() and not allow_dirty:
         raise SystemExit(f"Rule code differs from {FREEZE_TAG}; refusing to run.")
+    if not frozen_only and not allow_dirty:
+        _refuse(check_prereg())
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     labels = set(all_labels(frozen_only))
     jobs = []
@@ -296,6 +341,86 @@ def t_stat(rs: Sequence[float]) -> float:
     return st.mean(rs) / (st.stdev(rs) / math.sqrt(len(rs)))
 
 
+# ----------------------------------------------------------------------------- walk-forward vs frozen, paired
+
+def pair_table(wf_rows: Sequence[Dict[str, Any]], frozen_rows: Sequence[Dict[str, Any]],
+               by_day: bool = False) -> Any:
+    """One row per index and NY entry day (or per day): [R wf, trades wf, R frozen, trades frozen]."""
+    import numpy as np
+
+    pairs: Dict[tuple, List[float]] = {}
+    for col, rows in ((0, wf_rows), (2, frozen_rows)):
+        for t in rows:
+            day = t["entry_time"][:10]
+            cell = pairs.setdefault((day,) if by_day else (day, t["symbol"]), [0.0, 0.0, 0.0, 0.0])
+            cell[col] += t["r_multiple"]
+            cell[col + 1] += 1
+    return np.array([pairs[k] for k in sorted(pairs)], float).reshape(-1, 4)
+
+
+def paired_difference(wf_rows: Sequence[Dict[str, Any]], frozen_rows: Sequence[Dict[str, Any]],
+                      boot: int = BOOT, seed: int = 42, by_day: bool = False) -> Dict[str, float]:
+    """Average R of walk-forward minus frozen, with a percentile bootstrap 95% interval over the pairs.
+
+    A day only one side traded is a pair with an empty other side, so skipped setups count.
+    """
+    import numpy as np
+
+    a = pair_table(wf_rows, frozen_rows, by_day)
+    if not len(wf_rows) or not len(frozen_rows):
+        return {"pairs": len(a), "diff": float("nan"), "lo": float("nan"), "hi": float("nan")}
+
+    def diff(s: Any) -> Any:
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return s[..., 0] / s[..., 1] - s[..., 2] / s[..., 3]
+
+    rng = np.random.default_rng(seed)
+    out = np.empty(boot)
+    step = max(1, 2_000_000 // len(a))
+    for i in range(0, boot, step):
+        k = min(step, boot - i)
+        out[i:i + k] = diff(a[rng.integers(0, len(a), size=(k, len(a)))].sum(1))
+    lo, hi = np.nanpercentile(out, [2.5, 97.5])
+    return {"pairs": len(a), "diff": float(diff(a.sum(0))), "lo": float(lo), "hi": float(hi)}
+
+
+def pair_counts(wf_rows: Sequence[Dict[str, Any]], frozen_rows: Sequence[Dict[str, Any]]) -> Dict[str, int]:
+    """How many index-days are identical, changed, or traded by one version only."""
+    def by_key(rows: Sequence[Dict[str, Any]]) -> Dict[tuple, List[tuple]]:
+        out: Dict[tuple, List[tuple]] = {}
+        for t in rows:
+            out.setdefault((t["symbol"], t["entry_time"][:10]), []).append(_trade_sig(t))
+        return out
+
+    a, b = by_key(wf_rows), by_key(frozen_rows)
+    both = a.keys() & b.keys()
+    same = sum(sorted(a[k]) == sorted(b[k]) for k in both)
+    return {"identical": same, "changed": len(both) - same,
+            "only_walk_forward": len(a.keys() - b.keys()), "only_frozen": len(b.keys() - a.keys())}
+
+
+def verdicts(avg: float, p_holm: float, diff: Dict[str, float]) -> Tuple[str, str]:
+    """The two readings fixed in docs/walk_forward_prereg.md."""
+    edge = ("better than matched random entries" if avg > 0 and p_holm < ALPHA
+            else "no statistically significant edge was found")
+    if diff["lo"] > 0:
+        tuning = "re-choosing the numbers helped"
+    elif diff["hi"] < 0:
+        tuning = "re-choosing the numbers hurt"
+    else:
+        tuning = "no statistically significant difference was found"
+    return edge, tuning
+
+
+def earlier_p_values() -> List[float]:
+    """The ES+NQ p-values of the 5-year run, the first part of the Holm family."""
+    rows = json.loads(RANDOM_TEST_PATH.read_text(encoding="utf-8"))["rows"]
+    ps = [r["p_value"] for r in rows if r["symbol"] == "ES+NQ"]
+    if len(ps) != EARLIER_TESTS:
+        raise SystemExit(f"{RANDOM_TEST_PATH} has {len(ps)} ES+NQ tests, the design counts {EARLIER_TESTS}")
+    return ps
+
+
 # ----------------------------------------------------------------------------- matched random entries
 
 def random_p_value(rows: List[Dict[str, Any]], variant: str, years: Sequence[str], bars: Dict[str, Any],
@@ -351,16 +476,20 @@ def _short(label: str) -> str:
     return ", ".join(f"{p} {ps[p]:.2f}" for p in TUNED[variant])
 
 
-def report(runs: int = 10_000, seed: int = 42) -> None:
+def report(runs: int = 10_000, seed: int = 42, allow_dirty: bool = False) -> None:
     import numpy as np
 
+    if not allow_dirty:
+        _refuse(check_prereg() + check_chunks())
     res = load_results()
     if not res:
         print("No results yet.")
         return
     bars = None
     rng = np.random.default_rng(seed)
-    out: Dict[str, Any] = {"runs": runs, "seed": seed, "min_train_trades": MIN_TRAIN_TRADES, "variants": {}}
+    out: Dict[str, Any] = {"runs": runs, "seed": seed, "min_train_trades": MIN_TRAIN_TRADES,
+                           "prereg_tag": PREREG_TAG, "git_head": _git("rev-parse", "HEAD").stdout.strip(),
+                           "prereg_problems": check_prereg() + check_chunks(), "variants": {}}
     for variant in TUNED:
         flabel = frozen_label(variant)
         if flabel not in res:
@@ -406,14 +535,14 @@ def report(runs: int = 10_000, seed: int = 42) -> None:
             test_rows += test
             frozen_rows += ftest
             ctrain = next(c for c in table if c[0] == chosen)
-            print(f"Train {tr[0]}-{tr[-1]} -> chosen: {_short(chosen)}  (train {ctrain[1]} trades, {ctrain[2]:+.3f}R)")
-            print("   top 3 on train: " + " | ".join(f"{_short(c[0])}: {c[1]} tr, {c[2]:+.3f}R" for c in table[:3]))
+            print(f"Chosen on {tr[0]}-{tr[-1]}: {_short(chosen)}" + ("  (= frozen)" if chosen == flabel else ""))
             print(f"   test {ty}: chosen {len(test)} trades {avg_r(test):+.3f}R ({sum(t['r_multiple'] for t in test):+.1f}R) | "
                   f"frozen {len(ftest)} trades {avg_r(ftest):+.3f}R ({sum(t['r_multiple'] for t in ftest):+.1f}R)")
             windows.append({"test_year": ty, "train_years": tr, "chosen": chosen, "train_trades": ctrain[1],
                             "train_avg_r": ctrain[2], "test_trades": len(test), "test_avg_r": avg_r(test),
                             "test_total_r": sum(t["r_multiple"] for t in test), "frozen_test_trades": len(ftest),
-                            "frozen_test_avg_r": avg_r(ftest)})
+                            "frozen_test_avg_r": avg_r(ftest),
+                            "training_table": [{"set": c[0], "trades": c[1], "avg_r": c[2]} for c in table]})
         changes = sum(1 for a, b in zip(windows, windows[1:]) if a["chosen"] != b["chosen"])
         print()
         if bars is None:
@@ -421,28 +550,52 @@ def report(runs: int = 10_000, seed: int = 42) -> None:
             bars = load_bars()
         rand_avg, p = random_p_value(test_rows, variant, TEST_YEARS, bars, runs, rng)
         f_rand, f_p = random_p_value(frozen_rows, variant, TEST_YEARS, bars, runs, rng)
-        rs = [t["r_multiple"] for t in test_rows]
-        frs = [t["r_multiple"] for t in frozen_rows]
-        print(f"JOINED TEST YEARS {TEST_YEARS[0]}-{TEST_YEARS[-1]} (calibration month out):")
-        print(f"   walk-forward: {len(rs)} trades, {avg_r(test_rows):+.3f}R per trade, {sum(rs):+.1f}R total, "
-              f"t = {t_stat(rs):+.2f}; random {rand_avg:+.3f}R, p = {p:.4f}")
-        print(f"   frozen:       {len(frs)} trades, {avg_r(frozen_rows):+.3f}R per trade, {sum(frs):+.1f}R total, "
-              f"t = {t_stat(frs):+.2f}; random {f_rand:+.3f}R, p = {f_p:.4f}")
+        joined = {}
+        for name, rows, ravg, pv in (("walk-forward", test_rows, rand_avg, p), ("frozen", frozen_rows, f_rand, f_p)):
+            rs = [t["r_multiple"] for t in rows]
+            ci = mean_ci(rs)
+            blo, bhi = bootstrap_ci(rs, BOOT, seed)
+            joined[name] = {"trades": len(rs), "avg_r": ci["mean"], "total_r": sum(rs), "t": t_stat(rs),
+                            "lo": ci["lo"], "hi": ci["hi"], "boot_lo": blo, "boot_hi": bhi,
+                            "random_avg_r": ravg, "p_value": pv, "mde": mde(ci["se"]),
+                            "mde_adjusted": mde(ci["se"], ALPHA / (EARLIER_TESTS + len(TUNED)))}
+        print(f"JOINED TEST YEARS {TEST_YEARS[0]}-{TEST_YEARS[-1]} (calibration month out), ES and NQ together:")
+        for name, j in joined.items():
+            print(f"   {name + ':':<13} {j['trades']} trades, {j['avg_r']:+.3f}R per trade, 95% CI [{j['lo']:+.3f}, {j['hi']:+.3f}] "
+                  f"(bootstrap [{j['boot_lo']:+.3f}, {j['boot_hi']:+.3f}]), {j['total_r']:+.1f}R total")
+            print(f"   {'':<13} random {j['random_avg_r']:+.3f}R, p = {j['p_value']:.4f}; smallest detectable effect "
+                  f"{j['mde']:.3f}R (corrected {j['mde_adjusted']:.3f}R)")
+        diff = paired_difference(test_rows, frozen_rows, seed=seed)
+        diff_day = paired_difference(test_rows, frozen_rows, seed=seed, by_day=True)
+        counts = pair_counts(test_rows, frozen_rows)
+        print(f"   PAIRED DIFFERENCE walk-forward - frozen: {diff['diff']:+.3f}R per trade, 95% CI "
+              f"[{diff['lo']:+.3f}, {diff['hi']:+.3f}] ({diff['pairs']} pairs)")
+        print(f"      pairs: {counts['identical']} identical, {counts['changed']} changed, "
+              f"{counts['only_walk_forward']} only walk-forward, {counts['only_frozen']} only frozen; "
+              f"whole days as the unit: [{diff_day['lo']:+.3f}, {diff_day['hi']:+.3f}]")
         print(f"   chosen set changed {changes} time(s) in {len(windows) - 1} step(s)")
         hold, htable = choose(res, variant, [str(y) for y in range(int(FIRST_YEAR), int(TEST_YEARS[-1]) + 1)])
         hrow = next(c for c in htable if c[0] == hold)
-        print(f"   numbers for the sealed holdout (chosen on {FIRST_YEAR}-{TEST_YEARS[-1]}): {_short(hold)} "
-              f"({hrow[1]} trades, {hrow[2]:+.3f}R)")
+        print(f"   numbers for the sealed holdout (chosen on {FIRST_YEAR}-{TEST_YEARS[-1]}): {_short(hold)}")
         print()
         out["variants"][variant] = {
             "frozen_reproduces_5y": same, "complete": True, "windows": windows, "changes": changes,
             "identical_sets": same_groups,
-            "joined": {"trades": len(rs), "avg_r": avg_r(test_rows), "total_r": sum(rs), "t": t_stat(rs),
-                       "random_avg_r": rand_avg, "p_value": p},
-            "frozen_joined": {"trades": len(frs), "avg_r": avg_r(frozen_rows), "total_r": sum(frs), "t": t_stat(frs),
-                              "random_avg_r": f_rand, "p_value": f_p},
-            "holdout_numbers": hold,
+            "joined": joined["walk-forward"], "frozen_joined": joined["frozen"],
+            "paired_difference": diff, "paired_difference_by_day": diff_day, "pair_counts": counts,
+            "holdout_numbers": hold, "holdout_training": {"trades": hrow[1], "avg_r": hrow[2]},
         }
+    finished = [v for v, x in out["variants"].items() if x["complete"]]
+    if len(finished) == len(TUNED):
+        adj = holm(earlier_p_values() + [out["variants"][v]["joined"]["p_value"] for v in finished])[EARLIER_TESTS:]
+        print(f"READING (rules fixed in docs/walk_forward_prereg.md; Holm over {EARLIER_TESTS + len(TUNED)} tests)")
+        for v, ph in zip(finished, adj):
+            x = out["variants"][v]
+            x["joined"]["p_holm"] = ph
+            x["verdict_edge"], x["verdict_tuning"] = verdicts(x["joined"]["avg_r"], ph, x["paired_difference"])
+            print(f"   {v}: vs random p = {x['joined']['p_value']:.4f}, Holm {ph:.4f} -> {x['verdict_edge']}")
+            print(f"   {'':<{len(v)}}  vs frozen -> {x['verdict_tuning']}")
+        print()
     print("p-value: share of matched random runs (same index, trade count, stops and targets, random day / bar /")
     print("direction inside the test years) with an average R at least as high (one-sided).")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -466,13 +619,14 @@ def main() -> None:
     r = sub.add_parser("report")
     r.add_argument("--runs", type=int, default=10_000)
     r.add_argument("--seed", type=int, default=42)
+    r.add_argument("--allow-dirty", action="store_true", help="skip the pre-registration check (tests only)")
     args = ap.parse_args()
     if args.cmd == "chunk":
         run_chunk(args.start, args.keep_until, args.allow_dirty, args.frozen_only)
     elif args.cmd == "run":
         run_all(args.allow_dirty, args.jobs, args.frozen_only)
     else:
-        report(args.runs, args.seed)
+        report(args.runs, args.seed, args.allow_dirty)
 
 
 if __name__ == "__main__":
