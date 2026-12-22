@@ -7,20 +7,22 @@
     python tools/explain_saved.py trade --variant grade_a_only --date 2022-07-20
     add --facts to print the fact sheet, --prompt to print what a language model would receive
     add --model to let an online language model write the text (costs money, needs an API key or sign-in);
-        --model sonnet picks another one: opus (default), sonnet, fable, haiku or a full model id
+        --model sonnet picks another one: opus (default), sonnet, fable, haiku or a full model id;
+        --model gemini is Google's free model (needs a free Google key in GEMINI_API_KEY)
 """
 
 import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from explain.facts import FactSheet, result_facts, trade_facts
-from explain.online_model import DEFAULT_MODEL, OnlineModel
+from explain.online_model import DEFAULT_MODEL, connect
 from explain.writer import SYSTEM, Explanation, ModelUnavailable, explain, user_message
 from tools.oos_run import OUT_DIR, load_trades, outcome, stop_was_moved
 
@@ -46,7 +48,7 @@ def trade_sheets(variant: str, date: str, symbol: str) -> list:
     return [trade_facts(t, outcome(t), stop_was_moved(t)) for t in found]
 
 
-def source_note(e: Explanation, model: OnlineModel) -> str:
+def source_note(e: Explanation, model: Any) -> str:
     """One line on who wrote the text and what it cost."""
     if e.source == "model":
         who = f"written by {model.calls[-1]['model']}"
@@ -82,7 +84,7 @@ def main() -> None:
             print(SYSTEM + "\n\n" + user_message(sheet))
         else:
             try:
-                model = OnlineModel(args.model) if args.model else None
+                model = connect(args.model) if args.model else None
             except ModelUnavailable as e:
                 raise SystemExit(str(e))
             e = explain(sheet, model)

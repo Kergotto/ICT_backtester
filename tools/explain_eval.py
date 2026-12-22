@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Kyrylo Homberh
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Blind comparison of the writers of explanations: Opus, Sonnet and the template.
+"""Blind comparison of the writers of explanations: Opus, Sonnet, Google's free model and the template.
 
     python tools/explain_eval.py items                  # the 12 items, chosen by a fixed rule (free)
     python tools/explain_eval.py write --budget 1.00    # let the models write (costs money)
@@ -24,7 +24,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from explain.facts import FactSheet, trade_facts
-from explain.online_model import DECLINED, OnlineModel
+from explain.online_model import DECLINED, connect
 from explain.writer import explain
 from tools.explain_saved import result_sheet
 from tools.oos_run import OUT_DIR, load_trades, outcome, stop_was_moved
@@ -39,7 +39,8 @@ MAX_PER_VARIANT = 2
 SEEN_DATES = {"2022-07-20"}             # the trade the instructions were improved on
 RESULTS = ("pure", "grade_a_only")      # ES+NQ
 
-WRITERS = ("template", "sonnet", "opus")            # cheapest first
+WRITERS = ("template", "gemini", "sonnet", "opus")  # cheapest first
+FREE = ("template", "gemini")                       # never held back by the spending limit
 MARGIN = 0.3                                        # score points
 MAX_WRONG = 1                                       # texts with a wrong statement
 RESERVE = 0.10                                      # dollars kept free before each new text
@@ -91,7 +92,7 @@ def _save(path: Path, data: Dict[str, Any]) -> None:
 
 
 def write_texts(items: Sequence[FactSheet], path: Path, budget: float,
-                make_model: Callable[[str], Any] = OnlineModel) -> str:
+                make_model: Callable[[str], Any] = connect) -> str:
     """One text per item and writer. A text that exists is never written again. Returns why it stopped."""
     data = _load(path)
     for sheet in items:
@@ -103,7 +104,7 @@ def write_texts(items: Sequence[FactSheet], path: Path, budget: float,
                 e, cost, answered = explain(sheet), 0.0, []
             else:
                 spent = sum(t["cost"] for x in data.values() for t in x["texts"].values())
-                if spent + RESERVE > budget:
+                if writer not in FREE and spent + RESERVE > budget:
                     return f"stopped: ${spent:.2f} spent, the limit is ${budget:.2f}"
                 model = make_model(writer)
                 e = explain(sheet, model)
@@ -147,7 +148,7 @@ def rate_texts(data: Dict[str, Any], path: Path, ask: Callable[[str], str] = inp
         for k, text in enumerate(entry["order"]):
             if str(k) in done:
                 continue
-            show(f"\n{'=' * 78}\nItem {n} of {len(data)}: {title}\nText {'ABC'[k]}\n\n{text}\n")
+            show(f"\n{'=' * 78}\nItem {n} of {len(data)}: {title}\nText {'ABCD'[k]}\n\n{text}\n")
             score = answer("Helps a trader understand what happened and why, 1 (no) to 5 (very well) "
                            "[f = facts, q = stop]: ", "1 2 3 4 5", facts)
             wrong = score and answer("Does it say anything wrong? y / n [f = facts, q = stop]: ", "y n", facts)

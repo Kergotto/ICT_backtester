@@ -9,23 +9,27 @@ from the tag. Nothing below is changed after the first text is written.
 **Use the cheapest writer whose average score is within 0.3 points of the best average, counting
 only writers with at most one text that contains a wrong statement.**
 
-Cost order: template (free), Sonnet, Opus. If no writer qualifies, none is chosen and the
-instructions are fixed first. Everything else below is reported but does not decide.
+Cost order: template (free, works offline), Gemini (free tier), Sonnet, Opus. If no writer qualifies,
+none is chosen and the instructions are fixed first. Everything else below is reported but does not
+decide.
 
 ## Question
 
-Does a language model explain saved results and trades better than the fixed template, and is the
-more expensive model worth its price?
+Does a language model explain saved results and trades better than the fixed template, is a free
+model good enough, and is the most expensive one worth its price?
 
 ## Writers
 
 - **template**: the fixed sentences in `explain/writer.py`, no model.
+- **gemini**: `gemini-helium`, high thinking level, on Google's free tier. It is the strongest general
+  model that Google offered for free on 2026-12-22.
 - **sonnet**: `claude-sonnet-5-6`, medium effort.
 - **opus**: `claude-opus-5-6`, medium effort.
 
-All three get the same facts. Both models get the same instructions, and their drafts pass the same
-automatic check. A model has two attempts; if both fail, the reader would see the template, so the
-template's text and its score count for that model.
+Each model runs at its provider's default amount of thinking. All writers get the same facts. All
+models get the same instructions, and their drafts pass the same automatic check. A model has two
+attempts; if both fail, the reader would see the template, so the template's text and its score count
+for that model.
 
 ## Items (12)
 
@@ -39,8 +43,8 @@ Chosen by `python tools/explain_eval.py items` with seed 42, not by hand:
 ## Writing
 
 Each writer writes each text once. A finished text is never written again, so no better version can
-be picked. A stop for a technical reason (no connection, no credit, spending limit) is not a failed
-attempt; the same command continues later.
+be picked. A stop for a technical reason (no connection, no credit, spending limit, daily limit of
+the free tier) is not a failed attempt; the same command continues later.
 
 ## Rating
 
@@ -63,5 +67,8 @@ template, cost, and which model answered (the provider may pass a declined reque
 - One reader and 12 items: a choice for this project, not a general ranking of models and not a
   test of statistical significance.
 - The template always uses the same sentences, so the reader will recognise it. Only the
-  comparison between the two models is truly blind.
+  comparison between the models is truly blind.
+- The free tier has a daily limit, and Google may use what is sent to improve its products. With
+  billing switched on, Gemini's list price (1.50 / 7.50 US dollars per million tokens) is still below
+  Sonnet's (2 / 10), so the cost order would not change.
 - The reader wrote the strategy and knows its terms, so a beginner could judge clarity differently.

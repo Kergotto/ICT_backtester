@@ -62,7 +62,7 @@ def test_texts_are_written_once_and_never_again(tmp_path):
     assert ev.write_texts(_items(), path, 1.0, make) == ""
     first = path.read_text(encoding="utf-8")
     assert ev.write_texts(_items(), path, 1.0, make) == "" and path.read_text(encoding="utf-8") == first
-    assert asked == ["sonnet", "opus"] * 2
+    assert asked == ["gemini", "sonnet", "opus"] * 2
 
 
 def test_spending_limit_stops_before_the_next_text(tmp_path):
@@ -92,28 +92,41 @@ def test_rating_hides_the_writers_and_can_be_continued(tmp_path):
     assert sum(len(x) for x in saved.values()) == 1
     replies = iter(["3", "y"] * 10)
     assert ev.rate_texts(data, path, lambda q: next(replies), shown.append) is True
-    assert not any(w in x.lower() for x in shown for w in ("opus", "sonnet", "template", "cost"))
+    assert not any(w in x.lower() for x in shown for w in ("opus", "sonnet", "gemini", "template", "cost"))
 
 
 def _rated(scores, wrong=None):
     """data and ratings for texts named after their writer; scores = {writer: [per item]}."""
     n = len(next(iter(scores.values())))
     data = {str(i): {"texts": {w: {"text": w, "source": "model", "rejected": [], "cost": 0.0, "answered_by": []}
-                               for w in ev.WRITERS}, "order": ["opus", "template", "sonnet"]} for i in range(n)}
+                               for w in ev.WRITERS}, "order": ["opus", "template", "gemini", "sonnet"]} for i in range(n)}
     ratings = {str(i): {str(k): {"score": scores[w][i], "wrong": i < (wrong or {}).get(w, 0)}
-                        for k, w in enumerate(["opus", "template", "sonnet"])} for i in range(n)}
+                        for k, w in enumerate(["opus", "template", "gemini", "sonnet"])} for i in range(n)}
     return data, ratings
 
 
+def _scores(template, gemini, sonnet, opus):
+    return {"template": [template] * 4, "gemini": [gemini] * 4, "sonnet": [sonnet] * 4, "opus": [opus] * 4}
+
+
 @pytest.mark.parametrize("scores, wrong, chosen", [
-    ({"template": [3] * 4, "sonnet": [4] * 4, "opus": [5] * 4}, {}, "opus"),
-    ({"template": [3] * 4, "sonnet": [5, 5, 5, 4], "opus": [5] * 4}, {}, "sonnet"),        # within 0.3: the cheaper one
-    ({"template": [4] * 4, "sonnet": [4] * 4, "opus": [4] * 4}, {}, "template"),
-    ({"template": [3] * 4, "sonnet": [4] * 4, "opus": [5] * 4}, {"opus": 2}, "sonnet"),    # too many wrong statements
-    ({"template": [3] * 4, "sonnet": [4] * 4, "opus": [5] * 4}, {"opus": 1}, "opus"),
-    ({"template": [3] * 4, "sonnet": [4] * 4, "opus": [5] * 4}, dict.fromkeys(ev.WRITERS, 2), None),
+    (_scores(3, 3, 4, 5), {}, "opus"),
+    ({**_scores(3, 3, 5, 5), "sonnet": [5, 5, 5, 4]}, {}, "sonnet"),        # within 0.3: the cheaper one
+    ({**_scores(3, 5, 5, 5), "gemini": [5, 5, 5, 4]}, {}, "gemini"),        # good enough and free
+    (_scores(4, 4, 4, 4), {}, "template"),
+    (_scores(3, 3, 4, 5), {"opus": 2}, "sonnet"),                           # too many wrong statements
+    (_scores(3, 5, 4, 5), {"gemini": 2}, "opus"),
+    (_scores(3, 3, 4, 5), {"opus": 1}, "opus"),
+    (_scores(3, 3, 4, 5), dict.fromkeys(ev.WRITERS, 2), None),
 ])
 def test_the_rule_chooses_the_cheapest_good_writer(scores, wrong, chosen):
     s = ev.summarize(*_rated(scores, wrong))
     assert s["chosen"] == chosen
     assert "Chosen by the rule" in ev.report_text(s, 4)
+
+
+def test_the_spending_limit_never_holds_back_a_free_writer(tmp_path):
+    path = tmp_path / "texts.json"
+    why = ev.write_texts(_items()[:1], path, 0.05, lambda name: FakeModel(name, _result(), cost=0.0))
+    assert "limit is $0.05" in why
+    assert set(ev._load(path)[_result().title]["texts"]) == {"template", "gemini"}

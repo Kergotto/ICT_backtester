@@ -103,3 +103,11 @@ class OnlineModel:
         for s in steps or [usage]:
             self.calls.append({"model": getattr(s, "model", None) or (self.model if steps else response.model),
                                "input_tokens": s.input_tokens, "output_tokens": s.output_tokens})
+
+
+def connect(name: str) -> Any:
+    """The model behind a short name or a full model id."""
+    if name.startswith("gemini"):
+        from explain.gemini_model import GEMINI_MODEL, GeminiModel
+        return GeminiModel(GEMINI_MODEL if name == "gemini" else name)
+    return OnlineModel(name)
