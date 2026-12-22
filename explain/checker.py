@@ -14,11 +14,14 @@ from explain.facts import FactSheet
 
 PLACEHOLDER = re.compile(r"\{([A-Za-z0-9_]+)\}")
 MAX_SENTENCES = 14
+MAX_PARAGRAPHS = 4
+MAX_PER_PARAGRAPH = 5
+Draft = Sequence[Sequence[str]]         # paragraphs of sentences
 
 _NUMBER_WORDS = re.compile(
     r"\b(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|"
     r"eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundreds?|thousands?|millions?|"
-    r"half|halved|twice|doubled?|tripled?|quarter|per ?cent)\b", re.I)
+    r"thirds|a third of|one[- ]third|half|halved|twice|doubled?|tripled?|quarter|per ?cent)\b", re.I)
 
 BANNED = [
     (re.compile(r"\b(will|going to|guarantee[sd]?|next (day|week|month|year|trade|time)|tomorrow)\b", re.I),
@@ -36,13 +39,19 @@ _NEGATIVE = re.compile(r"\b(lost|loses?|losing|loss(es)?|negative|below zero)\b"
 _NEGATION = re.compile(r"\b(not|no|never|nor|neither|without)\b|n't", re.I)
 
 
-def check(sentences: Sequence[str], sheet: FactSheet) -> List[str]:
+def check(draft: Draft, sheet: FactSheet) -> List[str]:
     """Problems found in the draft (empty = it may be shown)."""
+    sentences = [x for paragraph in draft for x in paragraph]
     if not sentences:
         return ["the draft is empty"]
     issues: List[str] = []
     if len(sentences) > MAX_SENTENCES:
         issues.append(f"{len(sentences)} sentences, at most {MAX_SENTENCES} allowed")
+    if len(draft) > MAX_PARAGRAPHS:
+        issues.append(f"{len(draft)} paragraphs, at most {MAX_PARAGRAPHS} allowed")
+    for i, paragraph in enumerate(draft, 1):
+        if len(paragraph) > MAX_PER_PARAGRAPH:
+            issues.append(f"paragraph {i}: {len(paragraph)} sentences, at most {MAX_PER_PARAGRAPH} allowed")
     used = set()
     for i, sentence in enumerate(sentences, 1):
         ids = PLACEHOLDER.findall(sentence)
@@ -72,10 +81,10 @@ def check(sentences: Sequence[str], sheet: FactSheet) -> List[str]:
     return issues
 
 
-def fill(sentences: Sequence[str], sheet: FactSheet) -> str:
+def fill(draft: Draft, sheet: FactSheet) -> str:
     """Put the engine's values into a checked draft."""
-    out = []
-    for sentence in sentences:
+    def show(sentence: str) -> str:
         text = PLACEHOLDER.sub(lambda m: sheet.facts[m.group(1)].text, sentence).strip()
-        out.append(text[:1].upper() + text[1:])
-    return " ".join(out)
+        return text[:1].upper() + text[1:]
+
+    return "\n\n".join(" ".join(show(x) for x in paragraph) for paragraph in draft)

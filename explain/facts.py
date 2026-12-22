@@ -119,6 +119,8 @@ def result_facts(row: Dict[str, Any], trades: Sequence[Dict[str, Any]], stats: D
     s.add("p_adjusted", f"{p_adj:.2f}", "the same p-value corrected for testing several variants")
     s.add("verdict", EDGE if found else NO_EDGE,
           "the conclusion of the test; use it as it is, never rephrase it", required=True)
+    s.add("verdict_reason", f"the corrected p-value of {p_adj:.2f} is {'' if found else 'not '}below "
+                            f"the {stats['alpha']:.2f} limit", "why the test ends in that conclusion")
     s.add("mde", f"{row['mde']:.2f}R",
           "smallest average edge per trade this many trades would probably have detected; "
           "smaller edges cannot be ruled out")
@@ -189,6 +191,35 @@ def _exit_text(t: Dict[str, Any], moved: bool) -> str:
     return t["exit_reason"].replace("_", " ").lower()
 
 
+def _breakdown_text(t: Dict[str, Any]) -> str:
+    """How the parts of the position add up to the trade's R (same prices and weights as the engine)."""
+    way = 1 if t["direction"] == "LONG" else -1
+    risk = abs(t["entry_price"] - t["stop_loss"])
+    points = way * (t["exit_price"] - t["entry_price"])
+    weights = {p["label"]: p for p in t.get("partial_targets") or []}
+    hit = [weights[f"TP{n}"] for n in re.findall(r"TP(\d) hit @", t["meta"].get("management_summary") or "")]
+    if not hit:
+        side = "in favour of" if points > 0 else "against"
+        where = "at the entry price" if points == 0 else f"{abs(points):.2f} points {side} the trade"
+        return f"the whole position closed at {t['exit_price']:.2f}, {where}, and the starting risk was {risk:.2f} points"
+    rest = 1 - sum(p["weight"] for p in hit)
+    parts = [(f"the {p['weight']:.0%} closed at partial target {p['label'][2:]}",
+              p["weight"] * way * (p["price"] - t["entry_price"]) / risk) for p in hit]
+    parts.append((f"the remaining {rest:.0%} closed at {t['exit_price']:.2f}", rest * points / risk))
+    if abs(sum(r for _, r in parts) - t["r_multiple"]) > 1e-3:
+        raise ValueError(f"the parts of the {t['entry_time']} trade do not add up to its result")
+    text = "; ".join(f"{name} contributed {fmt_r(r)}" for name, r in parts)
+    shown = sum(round(r, 2) for _, r in parts)
+    return text + (" (rounded)" if abs(shown - round(t["r_multiple"], 2)) > 1e-6 else "")
+
+
+def _stop_side_text(t: Dict[str, Any]) -> str:
+    gap = (1 if t["direction"] == "LONG" else -1) * (t["final_stop_loss"] - t["entry_price"])
+    if gap == 0:
+        return "the moved stop was exactly at the entry price"
+    return f"the moved stop was {'already on the profitable' if gap > 0 else 'still on the losing'} side of the entry"
+
+
 def trade_facts(t: Dict[str, Any], outcome: str, stop_moved: bool) -> FactSheet:
     """One saved trade. `outcome` is W / L / BE from tools/oos_run.py."""
     m = t["meta"]
@@ -218,6 +249,9 @@ def trade_facts(t: Dict[str, Any], outcome: str, stop_moved: bool) -> FactSheet:
     if management:
         s.add("management", management, "stop moves and partial exits, in order")
     s.add("exit_reason", _exit_text(t, stop_moved), "why the trade closed", required=True)
+    if stop_moved and t["exit_reason"] in ("STOP_LOSS", "BE_TRAILED_SL"):
+        s.add("stop_side", _stop_side_text(t), "where the last stop was compared with the entry")
+    s.add("breakdown", _breakdown_text(t), "how the parts of the position add up to the result", required=True)
     s.add("outcome", OUTCOMES[outcome], "how the trade is counted", required=True)
     s.add("result_r", fmt_r(t["r_multiple"]), "result after slippage, before commission",
           t["r_multiple"], required=True)

@@ -24,11 +24,12 @@ PRICES = {
     "claude-sonnet-5-6": (2.0, 10.0), "claude-sonnet-5-5": (2.0, 10.0), "claude-sonnet-5": (2.0, 10.0),
     "claude-haiku-5-5": (0.1, 0.5),
 }
+DECLINED = "the model declined the request"
 NO_FALLBACK = {"claude-haiku-5-5"}      # the provider offers no substitute model for these
 
 SCHEMA = {"type": "object",
-          "properties": {"sentences": {"type": "array", "items": {"type": "string"}}},
-          "required": ["sentences"], "additionalProperties": False}
+          "properties": {"paragraphs": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}}},
+          "required": ["paragraphs"], "additionalProperties": False}
 
 
 class OnlineModel:
@@ -57,7 +58,7 @@ class OnlineModel:
         response = self._request(system, user)
         self._count(response)
         if response.stop_reason == "refusal":
-            raise ModelUnavailable("the model declined the request")
+            raise ModelUnavailable(DECLINED)
         if response.stop_reason != "end_turn":     # cut off, or never matched the schema: a new try can work
             raise ValueError(f"the reply was not finished ({response.stop_reason})")
         texts = [b.text for b in response.content if b.type == "text"]

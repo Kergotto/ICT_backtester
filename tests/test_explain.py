@@ -33,8 +33,9 @@ def _result(**kw):
 def _trade(**kw):
     t = {"variant": "grade_a_only", "variant_name": "Grade A", "symbol": "ES", "direction": "SHORT",
          "entry_time": "2022-07-20T09:42:00-04:00", "exit_time": "2022-07-20T10:21:00-04:00",
-         "entry_price": 4836.0, "stop_loss": 4843.0, "final_stop_loss": 4840.25,
-         "exit_reason": "BE_TRAILED_SL", "net_pnl": -112.0, "r_multiple": -0.095,
+         "entry_price": 4836.0, "exit_price": 4840.5, "stop_loss": 4843.0, "final_stop_loss": 4840.25,
+         "exit_reason": "BE_TRAILED_SL", "net_pnl": -112.0, "r_multiple": -0.0952381,
+         "partial_targets": [{"price": 4829.0, "weight": 1 / 3, "label": "TP1"}],
          "meta": {"retracement_type": "SMT_REVERSAL_MODEL", "retracement_detail": "SMT reversal",
                   "entry_trigger_detail": "1m Bearish CHoCH (< 4838.25) at 09:42",
                   "sl_anchor_detail": "above 09:38 high @ 4842.50",
@@ -47,7 +48,7 @@ def _trade(**kw):
 
 
 def _ok_draft(sheet):
-    return [f"The average was {{avg_r}} with a range of {{ci}}, so {{verdict}}."]
+    return [[f"The average was {{avg_r}} with a range of {{ci}}, so {{verdict}}."]]
 
 
 # --- facts ---------------------------------------------------------------------------------------
@@ -93,8 +94,33 @@ def test_trade_facts_read_as_plain_language():
 def test_exit_reason_follows_the_stop_not_the_engine_label():
     # Partials can make a trade BE_TRAILED_SL while the stop never moved.
     f = trade_facts(_trade(final_stop_loss=4843.0), "W", False).facts
-    assert f["exit_reason"].text == "price reached the original stop"
+    assert f["exit_reason"].text == "price reached the original stop" and "stop_side" not in f
     assert "changed" not in f["management"].text.lower()
+
+
+def test_breakdown_shows_how_the_parts_add_up():
+    f = trade_facts(_trade(), "BE", True)
+    assert f.facts["breakdown"].text == ("the 33% closed at partial target 1 contributed +0.33R; "
+                                         "the remaining 67% closed at 4840.50 contributed -0.43R")
+    assert f.facts["stop_side"].text == "the moved stop was still on the losing side of the entry"
+    assert "breakdown" in f.required
+    above = trade_facts(_trade(direction="LONG", final_stop_loss=4836.0, entry_price=4836.0, exit_price=4836.0,
+                               stop_loss=4829.0, r_multiple=0.0, partial_targets=[],
+                               meta={**_trade()["meta"], "management_summary": ""}), "BE", True).facts
+    assert above["stop_side"].text == "the moved stop was exactly at the entry price"
+    assert above["breakdown"].text == ("the whole position closed at 4836.00, at the entry price, "
+                                       "and the starting risk was 7.00 points")
+
+
+def test_breakdown_refuses_parts_that_do_not_match_the_result():
+    with pytest.raises(ValueError, match="do not add up"):
+        trade_facts(_trade(r_multiple=0.5), "BE", True)
+
+
+def test_verdict_reason_follows_the_verdict():
+    assert "is not below the 0.05 limit" in _result().facts["verdict_reason"].text
+    found = _result(p_value=0.001, p_holm_primary=0.006).facts["verdict_reason"].text
+    assert "is below the 0.05 limit" in found
 
 
 def test_layer_1_trades_have_no_grade():
@@ -114,6 +140,7 @@ def test_templates_pass_their_own_rules():
     ("The average was -0.10R.", "number was typed"),
     ("About half of the trades failed.", "'half'"),
     ("Roughly ten percent worked.", "'ten'"),
+    ("Only a third of the trades worked.", "'a third of'"),
     ("It was ½ of the risk.", "number was typed"),
     ("The value is {made_up}.", "unknown fact"),
     ("The value is {avg r}.", "broken placeholder"),
@@ -126,17 +153,24 @@ def test_templates_pass_their_own_rules():
 def test_bad_sentences_are_rejected(sentence, expected):
     sheet = _result()
     assert check(_ok_draft(sheet), sheet) == []
-    issues = check(_ok_draft(sheet) + [sentence], sheet)
+    issues = check(_ok_draft(sheet) + [[sentence]], sheet)
     assert any(expected in x for x in issues), issues
 
 
 def test_required_facts_must_appear():
-    issues = check(["The average was {avg_r}."], _result())
+    issues = check([["The average was {avg_r}."]], _result())
     assert "required fact {verdict} is missing" in issues and "required fact {ci} is missing" in issues
 
 
+def test_long_paragraphs_and_too_many_paragraphs_are_rejected():
+    sheet, ok = _result(), _ok_draft(_result())
+    assert any("paragraph 2: 6 sentences" in x for x in check(ok + [["It was measured."] * 6], sheet))
+    assert any("5 paragraphs" in x for x in check(ok + [["It was measured."]] * 4, sheet))
+
+
 def test_fill_uses_engine_text_only():
-    assert fill(["{verdict}."], _result()) == NO_EDGE[0].upper() + NO_EDGE[1:] + "."
+    verdict = NO_EDGE[0].upper() + NO_EDGE[1:] + "."
+    assert fill([["{verdict}.", "{verdict}."], ["{verdict}."]], _result()) == f"{verdict} {verdict}\n\n{verdict}"
 
 
 # --- flow ----------------------------------------------------------------------------------------
@@ -146,8 +180,8 @@ def test_model_gets_its_mistakes_back_and_can_fix_them():
 
     def model(system, user):
         seen.append(user)
-        draft = ["It lost 5R."] if len(seen) == 1 else _ok_draft(sheet)
-        return "```json\n" + json.dumps({"sentences": draft}) + "\n```"
+        draft = [["It lost 5R."]] if len(seen) == 1 else _ok_draft(sheet)
+        return "```json\n" + json.dumps({"paragraphs": draft}) + "\n```"
 
     e = explain(sheet, model)
     assert e.source == "model" and len(e.rejected) == 1
@@ -160,7 +194,8 @@ def test_bad_model_falls_back_to_the_template():
     assert e.text == explain(_result()).text
 
 
-@pytest.mark.parametrize("reply", ["", "[]", "{", '{"sentences": "x"}', '{"sentences": [1]}', '{"a": 1} {"b": 2}'])
+@pytest.mark.parametrize("reply", ["", "[]", "{", '{"paragraphs": "x"}', '{"paragraphs": ["x"]}',
+                                   '{"paragraphs": [[1]]}', '{"paragraphs": [[]]}', '{"a": 1} {"b": 2}'])
 def test_unreadable_replies_raise(reply):
     with pytest.raises(ValueError):
         parse_draft(reply)

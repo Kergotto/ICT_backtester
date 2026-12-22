@@ -15,7 +15,7 @@ anthropic = pytest.importorskip("anthropic")
 httpx2 = pytest.importorskip("httpx2")
 
 SHEET = _result()
-GOOD = json.dumps({"sentences": _ok_draft(SHEET)})
+GOOD = json.dumps({"paragraphs": _ok_draft(SHEET)})
 
 
 def _reply(text=GOOD, stop="end_turn", model=DEFAULT_MODEL, iterations=None):
@@ -75,7 +75,7 @@ def test_short_names_and_models_without_a_fallback():
 
 
 def test_rejected_draft_goes_back_with_its_problems():
-    model, seen = _model([_reply(json.dumps({"sentences": ["It lost 5R."]})), _reply()])
+    model, seen = _model([_reply(json.dumps({"paragraphs": [["It lost 5R."]]})), _reply()])
     e = explain(SHEET, model)
     second = json.loads(seen[1].content)["messages"][0]["content"]
     assert e.source == "model" and len(e.rejected) == 1
@@ -83,7 +83,7 @@ def test_rejected_draft_goes_back_with_its_problems():
     assert model.cost == pytest.approx(2 * 0.026)
 
 
-@pytest.mark.parametrize("stop, text", [("max_tokens", '{"sentences": ["cut'), ("schema_enforcement_failed", None),
+@pytest.mark.parametrize("stop, text", [("max_tokens", '{"paragraphs": [["cut'), ("schema_enforcement_failed", None),
                                         ("end_turn", None)])
 def test_unfinished_replies_are_tried_again(stop, text):
     model, seen = _model([_reply(text, stop), _reply()])
