@@ -30,7 +30,7 @@ CARDS: Dict[str, Card] = {
     "min_grade_A": Card(
         "Grade A or better only",
         "Skips setups graded B. With the rule off they are traded too.",
-        "Fewer, better trades: weak setups cost money and attention."),
+        "Fewer, better trades: weak setups cost money and attention.", checked=True),
     "ath_regime": Card(
         "All-time-high rules",
         "At an all-time high, with both indices bullish on the 4h, 1h and 15m, shorts are not taken, and special "
@@ -70,8 +70,9 @@ CARDS: Dict[str, Card] = {
         "When the two indices disagree, the move is less reliable."),
     "fvg_spent": Card(
         "Used gaps do not count",
-        "A fair value gap is no longer an entry zone once price has already continued from it.",
-        "The gap did its work; coming back later is a different situation."),
+        "A fair value gap is no longer an entry zone once a candle of its own timeframe has closed beyond a swing "
+        "formed since the gap (above a swing high for a bullish gap, below a swing low for a bearish one).",
+        "The gap did its work; coming back later is a different situation.", checked=True),
     "no_retrace_smt": Card(
         "No pullback needs a strong SMT",
         "An entry without a proper pullback is Grade B unless an SMT of that day took important liquidity.",
