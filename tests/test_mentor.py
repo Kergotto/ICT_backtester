@@ -105,6 +105,12 @@ def test_next_step_is_the_one_the_program_chose(calm, planted):
     assert "change nothing here" in finding_facts(planted, other).facts["next_step"].text
 
 
+def test_descriptions_do_not_tempt_a_writer_to_type_a_percentage(calm, planted):
+    for d in (calm, planted):
+        for sheet in [review_facts(d)] + [finding_facts(d, f["id"]) for f in d["findings"]]:
+            assert not [x for x in sheet.to_dict()["facts"] if "%" in x["meaning"]]
+
+
 def test_unknown_finding_is_named(calm):
     with pytest.raises(ValueError, match="nope"):
         finding_facts(calm, "nope")

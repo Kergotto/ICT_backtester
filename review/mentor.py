@@ -145,7 +145,8 @@ def _add_finding(s: MentorSheet, f: Saved, d: Saved, prefix: str = "") -> None:
         s.supported.append(p + "label")
     if f["ci"][0] is not None:
         s.add(p + "difference", _difference(f, f["all"]["value"]), "measured difference in the average result per trade")
-        s.add(p + "range", _interval(f), "95% range of differences that fit this data, same direction words as the difference")
+        s.add(p + "range", _interval(f), "range of differences that fit this data, same direction words as the "
+                                         "difference; the real one probably lies in it, but can lie outside")
         s.measured += [p + "difference", p + "range"]
     n, avg = f["only_b"]
     if f["group"] == "rule" and n:
@@ -367,6 +368,7 @@ Rules:
 - A trading idea says why a rule was made, not what it achieves. Introduce it as the idea.
 - State a reason only if a fact states it. If you offer one of your own, say that it may be so.
 - The only suggestion allowed is {{next_step}}. No other advice, no predictions, no "should" or "must".
+- A range holds the differences that fit the data. The real one can also lie outside it: never say that it must be inside.
 - "No clear effect" does not mean that there is no effect. "Too few trades" says nothing about the rule itself.
 - Explain a statistics term briefly the first time, also when it comes inside a fact.
 - Plain, short sentences, spoken to the trader as "you". No praise, no drama, no filler.
