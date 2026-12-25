@@ -6,11 +6,14 @@
     python tools/mentor.py list                                # every rule, exit and condition with its label
     python tools/mentor.py finding min_grade_A                 # one of them
     python tools/mentor.py finding min_grade_A --examples 2    # plus the latest trades that rule skipped
+    add --new-user to say in one sentence what each named rule does
+    add --long for the longer version with every range and reason (the one used to compare the writers)
     add --facts to print the facts, --prompt to print what a language model would receive
     add --model [NAME] to let an online language model write the text: gemini (free tier, Google may use what
         is sent), opus (default, costs money), sonnet, haiku or a full model id. Without it nothing is sent anywhere.
 
-Needs data/oos/strategy_review/review.json, written by tools/strategy_review.py run.
+Needs data/oos/strategy_review/review.json, written by tools/strategy_review.py run, and the saved trades
+behind it (for the drawdowns, years and last 12 months of the short version).
 """
 
 import argparse
@@ -23,10 +26,13 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from explain.facts import FactSheet  # noqa: E402
 from explain.online_model import DEFAULT_MODEL, connect  # noqa: E402
 from explain.writer import ModelUnavailable, user_message  # noqa: E402
+from review import brief  # noqa: E402
 from review.cards import CARDS  # noqa: E402
-from review.mentor import SYSTEM, MentorSheet, finding_facts, load, review_facts, skipped_examples, write  # noqa: E402
+from review.mentor import SYSTEM, finding_facts, load, review_facts, skipped_examples, write  # noqa: E402
+from review.numbers import mismatch, side_by_side  # noqa: E402
 from tools.explain_saved import source_note  # noqa: E402
 
 REVIEW = ROOT / "data" / "oos" / "strategy_review" / "review.json"
@@ -37,6 +43,22 @@ def read_review(path: Path = REVIEW) -> Dict[str, Any]:
     if not path.exists():
         raise SystemExit("There is no saved review yet: run tools/strategy_review.py run first")
     return load(path)
+
+
+def with_numbers(d: Dict[str, Any]) -> Dict[str, Any]:
+    """The review plus both sides of every rule and exit in plain numbers, from the same saved trades."""
+    from tools.oos_run import load_trades
+    from tools.rule_ablation import load_results
+    from tools.strategy_review import saved_comparisons
+
+    variants: Dict[str, Any] = {}
+    for t in load_trades():
+        variants.setdefault(t["variant"], []).append(t)
+    numbers = side_by_side(saved_comparisons(load_results(), variants))
+    wrong = mismatch(d, numbers)
+    if wrong:
+        raise SystemExit(f"The saved review and the saved trades do not belong together ({wrong}): run tools/strategy_review.py run again")
+    return {**d, "numbers": numbers}
 
 
 def list_text(d: Dict[str, Any]) -> str:
@@ -58,19 +80,21 @@ def example_texts(rule: str, n: int) -> List[str]:
     return [explain(trade_facts(t, outcome(t), stop_was_moved(t))).text for t in found]
 
 
-def show(sheet: MentorSheet, args: argparse.Namespace) -> None:
+def show(sheet: FactSheet, args: argparse.Namespace, above: str = "", below: str = "") -> None:
+    system = SYSTEM if args.long else brief.SYSTEM_BRIEF
     if args.facts:
         print(json.dumps(sheet.to_dict(), ensure_ascii=False, indent=2))
         return
     if args.prompt:
-        print(SYSTEM + "\n\n" + user_message(sheet))
+        print(system + "\n\n" + user_message(sheet))
         return
     try:
         model = connect(args.model) if args.model else None
     except ModelUnavailable as e:
         raise SystemExit(str(e))
-    e = write(sheet, model)
-    print(f"{sheet.title}\n\n{e.text}")
+    e = (write(sheet, model) if args.long else
+         write(sheet, model, system=system, checker=brief.check_brief, template=brief.brief_template))
+    print("\n\n".join(x for x in (sheet.title if args.long else sheet.title.upper(), above, e.text, below) if x))
     if model:
         print("\n" + source_note(e, model))
         for n, problems in enumerate(e.rejected, 1):
@@ -86,6 +110,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         if name == "finding":
             p.add_argument("id", help="as shown by `list`")
             p.add_argument("--examples", type=int, default=0, metavar="N", help="latest trades the rule skipped")
+        p.add_argument("--long", action="store_true")
+        p.add_argument("--new-user", action="store_true")
         p.add_argument("--facts", action="store_true")
         p.add_argument("--prompt", action="store_true")
         p.add_argument("--model", nargs="?", const=DEFAULT_MODEL, metavar="NAME")
@@ -96,16 +122,26 @@ def main(argv: Optional[List[str]] = None) -> None:
     if args.cmd == "list":
         print(list_text(d))
         return
+    if not args.long:
+        d = with_numbers(d)
     if args.cmd == "review":
-        show(review_facts(d), args)
+        if args.long:
+            show(review_facts(d), args)
+        else:
+            notes = "\n".join(f"- {brief.rule_note(x)}" for x in brief.explained_rules(d)) if args.new_user else ""
+            show(brief.review_brief(d), args, notes, brief.review_table(d))
         return
     try:
-        sheet = finding_facts(d, args.id)
+        sheet = finding_facts(d, args.id) if args.long else brief.finding_brief(d, args.id)
     except ValueError as e:
         raise SystemExit(str(e))
     if args.examples and next(f for f in d["findings"] if f["id"] == args.id)["group"] != "rule":
         raise SystemExit("Examples exist only for rules: they are the trades a rule skipped")
-    show(sheet, args)
+    if args.long:
+        show(sheet, args)
+    else:
+        note = f"What it does: {CARDS[args.id].does}" if args.new_user else ""
+        show(sheet, args, "\n\n".join(x for x in (note, brief.headline(d, args.id)) if x), brief.finding_table(d, args.id))
     if args.facts or args.prompt:
         return
     if not CARDS[args.id].checked:

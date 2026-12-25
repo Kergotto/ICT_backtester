@@ -205,13 +205,15 @@ def saved_file(calm, tmp_path, monkeypatch):
     path = tmp_path / "review.json"
     path.write_text(json.dumps(calm), encoding="utf-8")
     monkeypatch.setattr(cli, "read_review", lambda: json.loads(path.read_text(encoding="utf-8")))
+    monkeypatch.setattr(cli, "with_numbers", lambda d: d)
 
 
 def test_command_uses_no_model_unless_asked(saved_file, monkeypatch, capsys):
     def never(*a):
         raise AssertionError("a model was contacted")
     monkeypatch.setattr(cli, "connect", never)
-    for args in (["review"], ["finding", "min_grade_A"], ["list"], ["review", "--prompt"], ["review", "--facts"]):
+    for args in (["review"], ["finding", "min_grade_A"], ["list"], ["review", "--prompt"], ["review", "--facts"],
+                 ["review", "--long"], ["finding", "min_grade_A", "--long"], ["review", "--long", "--prompt"]):
         cli.main(args)
         assert capsys.readouterr().out.strip()
     with pytest.raises(AssertionError):

@@ -15,7 +15,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from explain.checker import MAX_PARAGRAPHS, MAX_PER_PARAGRAPH, MAX_SENTENCES, PLACEHOLDER, Draft, check, fill
 from explain.facts import FactSheet, fmt_r
@@ -440,7 +440,8 @@ def template_draft(s: MentorSheet) -> List[List[str]]:
     return [p for p in (answer, middle, limits, end) if p]
 
 
-def write(sheet: MentorSheet, model: Optional[Model] = None, attempts: int = 2) -> Explanation:
+def write(sheet: FactSheet, model: Optional[Model] = None, attempts: int = 2, system: str = SYSTEM,
+          checker: Callable[[Draft, Any], List[str]] = check_mentor, template: Callable[[Any], List[List[str]]] = template_draft) -> Explanation:
     """Checked text for the sheet. A model gets `attempts` tries, then the template is used."""
     rejected: List[List[str]] = []
     unavailable = ""
@@ -449,8 +450,8 @@ def write(sheet: MentorSheet, model: Optional[Model] = None, attempts: int = 2) 
     for _ in range(attempts if model else 0):
         message, draft = user_message(sheet, issues, draft), None
         try:
-            draft = parse_draft(model(SYSTEM, message))
-            issues = check_mentor(draft, sheet)
+            draft = parse_draft(model(system, message))
+            issues = checker(draft, sheet)
         except ModelUnavailable as e:
             unavailable = str(e)
             break
@@ -459,8 +460,8 @@ def write(sheet: MentorSheet, model: Optional[Model] = None, attempts: int = 2) 
         if not issues:
             return Explanation(fill(draft, sheet), "model", rejected)
         rejected.append(issues)
-    draft = template_draft(sheet)
-    problems = check_mentor(draft, sheet)
+    draft = template(sheet)
+    problems = checker(draft, sheet)
     if problems:
         raise RuntimeError(f"the template broke its own rules: {problems}")
     return Explanation(fill(draft, sheet), "template", rejected, unavailable)
