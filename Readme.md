@@ -35,13 +35,13 @@ This project follows an 8-month academic development lifecycle aligned with bach
 - [x] Implement dynamic Micro-contract (MES/MNQ) fallback sizing to enforce strict dollar-risk limits ($800–$1,100) on highly volatile setups.
 
 #### Stage 3: Machine Learning Optimization & Adaptivity (Month 5)
-- [ ] Parameterize system constants (liquidity tolerances, macro time windows) into configuration files.
-- [ ] Implement Walk-Forward optimization (In-Sample / Out-of-Sample windows) for adaptive parameter tuning.
+- [x] Move the run settings (dates, costs, risk, entry window, rule switches, strategy versions) into a validated configuration file.
+- [x] Implement Walk-Forward optimization (In-Sample / Out-of-Sample windows) for adaptive parameter tuning.
 - [ ] **Machine Learning Optimization:** Feed historical execution data through an ML optimizer to analyze thousands of executed trades. Bounded by the engine's deterministic experience guardrails, the ML model will identify valid statistical edges and hidden correlations (e.g., time-of-day, volatility, stop-loss widths) without curve-fitting.
 
 #### Stage 4: LLM-Based Analytics & Translation (Month 6)
-- [ ] **LLM Translation Agent:** Integrate a structured LLM explanation module to act as a bridge between the complex quantitative output and human readability.
-- [ ] Interpret quantified backtest metrics, ML optimization matrices, and performance summaries into plain-English, actionable trading insights (e.g., translating raw Sharpe ratios and variance into clear strategy adjustments).
+- [x] **LLM Translation Agent:** Integrate a structured LLM explanation module to act as a bridge between the complex quantitative output and human readability.
+- [x] Explain backtest results and the measured effect of each strategy rule in plain English. The verdict on every rule comes from code, by a criterion fixed in advance; the language model only explains it and gives no trading advice.
 
 #### Stage 5: Advanced Pattern Mining & Finalization (Months 7–8)
 - [ ] (Optional) Apply Association Rule Mining to extract multi-factor pattern combinations.
