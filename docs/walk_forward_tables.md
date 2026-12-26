@@ -37,6 +37,10 @@ tables were asked for by the supervisor on 2026-12-24, after the registered resu
 - Added after the first full run (wording only, no other number changes): the largest drawdown is given in dollars, as a
   share of two accounts added together (one per index, as in the 5-year table) and as a share of one account.
 
+- Added after the results were known: `tools/walk_forward_chart.py` draws the saved shared-day random runs as a histogram with
+  the strategy's average as a line. It is a picture of the shared-day check, so the share of runs at least as good as the
+  strategy is that p-value and not the registered one. Bars are 0.01R wide and the strategy's average is an edge between bars.
+
 ## How it is read (fixed in advance)
 
 - The registered p-value and the registered readings stay the result. The shared-day p-value is a
