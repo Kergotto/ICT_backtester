@@ -17,6 +17,7 @@ from review.findings import MIN_TRADES, NO_EFFECT, SUPPORTED, TOO_FEW, WORTH_TES
 from review.mentor import _ACTION, _HEDGE, _NOT, _SWITCH, Saved, _next_step, _trades
 
 SAME = 0.005                               # R: smaller differences are shown as "about the same"
+SAME_DROP = 0.5                            # R: the same for the biggest drop
 MIN_RECENT = 20                            # compared trades in both periods before the overview names a recent move
 MAX_WORDS = {"finding": 130, "review": 170}
 MAX_BRIEF_PARAGRAPHS, MAX_BRIEF_SENTENCES = 3, 8
@@ -63,13 +64,14 @@ def _years(f: Saved, x: Saved) -> str:
     return "by year, the average trade was " + _and([f"{what} in {_and(ys)}" for what, ys in groups if ys])
 
 
-def _drop(f: Saved, x: Saved) -> str:
+def _drop(f: Saved, x: Saved, counts: bool = False) -> str:
     a, b = x["a"]["drop"], x["b"]["drop"]
     first, second = _sides(f)
-    if abs(a - b) < 0.5:
+    if abs(a - b) < SAME_DROP:
         return f"the biggest drop was about the same: {a:.0f}R {first} and {b:.0f}R {second}"
-    small, large, where, other = (a, b, first, second) if a < b else (b, a, second, first)
-    return f"the biggest drop was smaller {where}: {small:.0f}R, against {large:.0f}R {other}"
+    small, large, where, other = (x["a"], x["b"], first, second) if a < b else (x["b"], x["a"], second, first)
+    over = [f" over {s['n']} trades" if counts else "" for s in (small, large)]
+    return f"the biggest drop was smaller {where}: {small['drop']:.0f}R{over[0]}, against {large['drop']:.0f}R{over[1]} {other}"
 
 
 def _recent(f: Saved, x: Saved) -> str:
@@ -122,6 +124,15 @@ def _moved(d: Saved) -> Optional[Saved]:
     return max(pool, key=lambda f: (abs(f["change"]["value"]) / f["change"]["se"], f["id"])) if pool else None
 
 
+def _widest_drop(d: Saved) -> Optional[Saved]:
+    """The comparison whose two sides differ most in their biggest drop, among those with enough trades."""
+    numbers = d.get("numbers", {})
+    gap = {f["id"]: abs(numbers[f["id"]]["a"]["drop"] - numbers[f["id"]]["b"]["drop"])
+           for f in d["findings"] if f["label"] != TOO_FEW and f["id"] in numbers}
+    pool = [f for f in d["findings"] if gap.get(f["id"], 0) >= SAME_DROP]
+    return max(pool, key=lambda f: (gap[f["id"]], f["id"])) if pool else None
+
+
 def review_brief(d: Saved) -> FactSheet:
     n = len(d["findings"])
     count = {k: sum(f["label"] == k for f in d["findings"]) for k in VERDICT}
@@ -141,6 +152,11 @@ def review_brief(d: Saved) -> FactSheet:
             if x:
                 s.add(key + "_drop", _drop(f, x), f"biggest fall of the account for {{{key}_name}}, a full statement")
                 s.add(key + "_years", _years(f, x), f"every calendar year for {{{key}_name}}, a full statement")
+    f = _widest_drop(d)
+    if f:
+        s.add("drop_name", _name(f), "name of the comparison with the largest difference in the biggest drop", required=True)
+        s.add("drop", _drop(f, d["numbers"][f["id"]], counts=True),
+              "biggest fall of the account for {drop_name}, a full statement; more trades leave more room for a fall", required=True)
     f = _moved(d)
     if f:
         x = d.get("numbers", {}).get(f["id"])
@@ -241,8 +257,9 @@ def brief_template(s: FactSheet) -> List[List[str]]:
         first = ["{verdict}.", "So far, {better}."] + (["{drop}."] if has("drop") else [])
         return [first] + ([["{years}.", "{recent}."]] if has("years") else []) + [end]
     lean = [f"{{{k}_name}}: {{{k}}}." for k in ("plus", "minus") if has(k)]
+    drop = ["{drop_name} differed most in risk: {drop}."] if has("drop_name") else []
     moved = ["What changed most lately is {moved_name}: {moved}."] if has("moved") else []
-    return [["{verdict}."] + (["This is what stood out so far."] if lean else []) + lean] + ([moved] if moved else []) + [end]
+    return [["{verdict}."] + (["This is what stood out so far."] if lean else []) + lean] + ([drop + moved] if drop or moved else []) + [end]
 
 
 # ----------------------------------------------------------------------------- the verdict line and the tables
@@ -304,7 +321,7 @@ def rule_note(finding_id: str) -> str:
 
 def explained_rules(d: Saved) -> List[str]:
     """Comparisons the overview names, for a reader who does not know them yet."""
-    found = [_strongest(d, 1), _strongest(d, -1), _moved(d)]
+    found = [_strongest(d, 1), _strongest(d, -1), _widest_drop(d), _moved(d)]
     if d["next_test"]:
         found.append(next(f for f in d["findings"] if f["id"] == d["next_test"]["id"]))
     return list(dict.fromkeys(f["id"] for f in found if f))

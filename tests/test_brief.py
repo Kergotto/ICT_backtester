@@ -125,6 +125,24 @@ def test_overview_names_no_side_from_few_trades(calm):
     assert set(s.facts) == {"verdict", "next_step"} and _text(s).text
 
 
+def test_overview_names_the_widest_drop_gap_with_its_trade_counts(calm):
+    d = copy.deepcopy(calm)
+    for x in d["numbers"].values():
+        x["a"]["drop"] = x["b"]["drop"] = 20.0
+    assert brief._widest_drop(d) is None and "drop_name" not in brief.review_brief(d).facts
+    for f in d["findings"]:
+        if f["id"] in ("min_grade_A", "one_trade_es_nq", "fomc"):
+            f["label"] = NO_EFFECT
+    d["numbers"]["min_grade_A"]["b"]["drop"], d["numbers"]["one_trade_es_nq"]["b"]["drop"] = 10.0, 50.0
+    d["numbers"]["fomc"]["b"]["drop"] = 90.0
+    _finding(d, "fomc")["label"] = TOO_FEW
+    s, x = brief.review_brief(d), d["numbers"]["one_trade_es_nq"]
+    assert s.facts["drop_name"].text == f'"{brief.CARDS["one_trade_es_nq"].title}"' and "one_trade_es_nq" in brief.explained_rules(d)
+    assert s.facts["drop"].text == (f"the biggest drop was smaller with the rule: 20R over {x['a']['n']} trades, "
+                                    f"against 50R over {x['b']['n']} trades without the rule")
+    assert s.facts["drop"].text in _text(s).text
+
+
 def test_table_shows_every_year_and_the_untested_future(calm):
     t = brief.finding_table(calm, "min_grade_A")
     assert all(f"Average in {y}" in t for y in range(2022, 2027)) and "After 2026-11-06" in t and "not tested yet" in t
