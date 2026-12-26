@@ -34,6 +34,9 @@ tables were asked for by the supervisor on 2026-12-24, after the registered resu
   rule would have picked with commission inside R. That last one is information only: nothing is
   chosen again.
 
+- Added after the first full run (wording only, no other number changes): the largest drawdown is given in dollars, as a
+  share of two accounts added together (one per index, as in the 5-year table) and as a share of one account.
+
 ## How it is read (fixed in advance)
 
 - The registered p-value and the registered readings stay the result. The shared-day p-value is a

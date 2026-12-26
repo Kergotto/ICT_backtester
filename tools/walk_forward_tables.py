@@ -231,7 +231,8 @@ def choices(res: Dict[str, List[Trade]], variant: str, report: Dict[str, Any]) -
 
 
 def account(rows: Sequence[Trade]) -> Dict[str, float]:
-    """Daily Sharpe and largest drawdown of two accounts added together, as in tools/oos_run.py summary."""
+    """Daily Sharpe and largest drawdown: of two accounts added together (one per index), as in tools/oos_run.py
+    summary, and of a single account. The fall in dollars is the same, only the share of the account differs."""
     import pandas as pd
 
     from run_config import load_config
@@ -239,8 +240,10 @@ def account(rows: Sequence[Trade]) -> Dict[str, float]:
 
     days = pd.bdate_range(f"{wf.TEST_YEARS[0]}-01-01", wf.DATA_END[:10], inclusive="left")
     days = days[(days < pd.Timestamp(wf.CALIBRATION[0])) | (days > pd.Timestamp(wf.CALIBRATION[1]))]
-    m = table_metrics(list(rows), 2 * float(load_config(str(wf.CONFIG_PATH)).engine["initial_capital"]), days)
-    return {k: m[k] for k in ("sharpe", "dd_pct", "pnl", "pf")}
+    capital = float(load_config(str(wf.CONFIG_PATH)).engine["initial_capital"])
+    m = table_metrics(list(rows), 2 * capital, days)
+    return {**{k: m[k] for k in ("sharpe", "dd_pct", "dd_usd", "pnl", "pf")}, "capital": capital,
+            "dd_pct_one_account": table_metrics(list(rows), capital, days)["dd_pct"]}
 
 
 def cell_rows(rows: Sequence[Trade], cells: Dict[str, float]) -> List[Dict[str, Any]]:
@@ -295,13 +298,16 @@ def text(d: Dict[str, Any]) -> str:
                          f"{m['p_registered']:>6.3f} {holm:>6} {m['p_shared_day']:>8.3f} {m['mde']:>8.3f} {m['mde_adjusted']:>6.3f} "
                          f"{m['sharpe']:>7.2f} {m['dd_pct']:>6.1f}%")
     lines += ["", "p: registered test, one-sided. Holm: corrected for 8 tests. p shared: extra check outside the registered plan, an ES and",
-              "an NQ trade of one day stay on one random day. detect.: smallest effect found with 80% power, (/8) with the correction.", ""]
+              "an NQ trade of one day stay on one random day. detect.: smallest effect found with 80% power, (/8) with the correction.",
+              "Sharpe and max DD: closed trades, two accounts added together (one per index); one account is given below.", ""]
     for v, x in d["variants"].items():
         p = x["paired"]
         lines.append(f"{NAMES[v]}: walk-forward minus frozen {_r(p['diff'])}R [{_r(p['lo'])}, {_r(p['hi'])}], {p['days']} days")
         for name, m in x["main"].items():
             lines.append(f"   {name}: commission {m['cost_r']:.4f}R per trade; both indices traded on {m['both_index_days']} days; "
-                         f"random entries with shared days {_r(m['random_shared_avg_r'])}R, SD {m['random_shared_sd']:.4f}")
+                         f"random entries with shared days {_r(m['random_shared_avg_r'])}R, SD {m['random_shared_sd']:.4f}; "
+                         f"largest fall ${m['dd_usd']:,.0f} = {m['dd_pct_one_account']:.1f}% of one ${m['capital']:,.0f} account, "
+                         f"{m['dd_pct']:.1f}% of two")
     lines += ["", "CHOSEN NUMBERS"]
     for v, x in d["variants"].items():
         for w in x["windows"]:

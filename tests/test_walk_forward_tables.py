@@ -153,7 +153,9 @@ def test_tables_from_invented_results():
     assert len(m["cells"]) == 12 and sum(c["trades"] for c in m["cells"] if c["symbol"] != "ES+NQ" and c["year"] != "all") == 240
     whole = m["cells"][-1]
     assert (whole["year"], whole["symbol"], whole["avg_r"]) == ("all", "ES+NQ", m["avg_r"])
+    assert m["dd_pct_one_account"] > m["dd_pct"] > 0 and m["dd_usd"] > 0
     out = wt.text(d)
+    assert f"{m['dd_pct_one_account']:.1f}% of one $100,000 account" in out
     assert "outside the registered plan" in out and "Training windows overlap" in out and "nan" not in out
 
 
