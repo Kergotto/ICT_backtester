@@ -15,6 +15,16 @@ Built entirely in Python, the engine processes historical data to execute struct
 
 Every run of `main.py` writes a log file to `logs/` (it stays on your computer, git ignores it): the settings and code version used, the data loaded, the result of every strategy version, warnings and errors. The path is shown when the run ends. The longer scripts `tools/rule_ablation.py`, `tools/walk_forward_tables.py` and `tools/mentor.py` log their start, end and errors in the same way.
 
+### Trade Charts
+
+`tools/trade_chart.py` draws a saved trade on its candles: entry, stop and every move of the stop, targets, partial exits and the exit.
+
+```
+python tools/trade_chart.py --variant grade_a_only --date 2026-10-08 --lang en
+```
+
+It needs the trades saved by `tools/oos_run.py` and the same price data. Each fill is compared with the candles first, and a trade that does not fit them is not drawn. A month (`--date 2026-10`) draws every trade of that month. The pictures go to `data/oos/charts/`.
+
 ---
 
 ### Development Roadmap (Academic Schedule)
