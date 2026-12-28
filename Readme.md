@@ -6,7 +6,7 @@ Built entirely in Python, the engine processes historical data to execute struct
 
 ### Core Design Principles
 
-- **Zero Lookahead Bias:** The deadliest sin in quantitative finance is peeking into the future. This engine enforces strict temporal boundaries; all structural and entry logic is evaluated strictly on closed candle states to ensure mathematically valid test results.
+- **Closed Candles Only, Against Lookahead Bias:** The deadliest sin in quantitative finance is peeking into the future. The engine is designed to avoid it: the strategy makes its decisions on closed candles only. A test that hides all later prices still found seven places in the frozen version where the preparation of price levels and SMT divergences depends on later prices. Their effect was measured with a corrected copy: over five years the average result per trade changed by at most 0.037R in any strategy version, and the conclusions stayed the same. The frozen version is kept unchanged so that its results can be reproduced.
 - **Trader's Experience Encapsulation:** The system explicitly hardcodes "veteran trader" experience into the execution logic. By injecting human context—such as blocking counter-trend shorts into All-Time Highs or forbidding continuation trades after exhausted 200+ point expansion legs—the engine avoids the common pitfall of executing mathematically valid but contextually poor setups.
 - **Modular Architecture:** Strategy logic is decoupled from broker simulation. Modifications to how a swing point or Fibonacci level is calculated do not require re-engineering the core portfolio or execution manager.
 - **Accuracy Over Speed:** The primary objective is absolute mathematical precision and visual chart alignment over raw execution speed.
