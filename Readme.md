@@ -23,7 +23,7 @@ Every run of `main.py` writes a log file to `logs/` (it stays on your computer, 
 python tools/trade_chart.py --variant grade_a_only --date 2026-10-08 --lang en
 ```
 
-It needs the trades saved by `tools/oos_run.py` and the same price data. Each fill is compared with the candles first, and a trade that does not fit them is not drawn. A month (`--date 2026-10`) draws every trade of that month. The pictures go to `data/oos/charts/`.
+It needs the trades saved by `tools/oos_run.py` and the same price data. Each fill is compared with the candles first, and a trade that does not fit them is not drawn. A month (`--date 2026-10`) draws every trade of that month. Add `--structure` to see the market structure known at the entry instead: 5-minute swings and fair value gaps, the highs and lows of the Asian and London sessions, and the 1-minute break that triggered the entry (`tools/structure_chart.py`). The pictures go to `data/oos/charts/`.
 
 ---
 

@@ -4,12 +4,12 @@
 
     python tools/trade_chart.py --variant grade_a_only --date 2026-10-08
     python tools/trade_chart.py --variant pure --date 2026-10 --symbol NQ     # every NQ trade of a month
-    add --lang en for English labels
+    add --lang en for English labels, --structure for the market structure known at the entry (tools/structure_chart.py)
 
 Reads the trades that tools/oos_run.py saved and the same price data; runs no backtest. Before a trade is drawn, its fills
 are compared with the candles (see `check`): a trade that does not fit them is not drawn. Prices are back-adjusted for
 contract rolls, so old trades show other prices than the contract had on that day. R includes slippage, not commission.
-Saves data/oos/charts/<symbol>_<date>_<time>_<variant>_<lang>.png.
+Saves data/oos/charts/<symbol>_<date>_<time>_<variant>_<lang>.png (or ..._structure.png).
 """
 from __future__ import annotations
 
@@ -37,6 +37,8 @@ MAX_CANDLES = 120
 BEFORE, AFTER = 40, 15                  # candles shown around the trade
 TICK_STEPS = (5, 10, 15, 30, 60, 120, 240, 720, 1440)   # minutes between time labels
 STOP, TARGET, INK, MUTED, GRID, CANDLE = "#d03b3b", "#2370cd", "#191919", "#666666", "#ececec", "#8a8a8a"
+STYLE = {"font.family": ["Times New Roman", "DejaVu Serif"], "font.size": 12, "text.color": INK,
+         "axes.labelcolor": INK, "xtick.color": MUTED, "ytick.color": MUTED}
 WORDS = {
     "uk": {"LONG": "довга позиція", "SHORT": "коротка позиція", "entry": "Вхід", "exit": "Вихід", "partial": "Часткове закриття",
            "stop": "Стоп", "first_stop": "Початковий стоп", "moved_stop": "Переміщений стоп", "target": "Кінцева ціль",
@@ -167,6 +169,37 @@ def time_labels(index: pd.DatetimeIndex, minutes: int) -> Tuple[List[int], List[
     return at, text
 
 
+def draw_candles(ax: Any, shown: pd.DataFrame, height: float) -> None:
+    for up in (True, False):                        # rising candles hollow, falling candles filled: readable in black and white
+        pick = [i for i, (o, c) in enumerate(zip(shown["open"], shown["close"])) if (c >= o) == up]
+        c = shown.iloc[pick]
+        ax.vlines(pick, c["low"], c["high"], color=CANDLE, linewidth=0.8, zorder=2)
+        body = (c["close"] - c["open"]).abs().clip(lower=0.004 * height)
+        ax.bar(pick, body, 0.64, bottom=c[["open", "close"]].min(axis=1), facecolor="white" if up else CANDLE,
+               edgecolor=CANDLE, linewidth=0.8, zorder=3)
+
+
+def label_levels(ax: Any, levels: List[Tuple[float, str, str]], height: float, lang: str) -> None:
+    """Names and prices in a column on the right, each joined to its level."""
+    side = ax.get_yaxis_transform()
+    for (price, name, color), at in zip(levels, spread([p for p, _, _ in levels], 0.052 * height)):
+        ax.plot([1.0, 1.03], [price, at], transform=side, color=color, linewidth=1, clip_on=False)
+        ax.text(1.04, at, f"{name}: {number(price, '.2f', lang)}", transform=side, va="center", fontsize=11)
+
+
+def finish_axes(ax: Any, shown: pd.DataFrame, minutes: int, lang: str) -> None:
+    ax.set_xticks(*time_labels(shown.index, minutes))
+    ax.yaxis.set_major_formatter(lambda v, _: number(v, ".0f" if v == round(v) else ".2f", lang))
+    ax.set_xlabel(WORDS[lang]["x"])
+    ax.set_ylabel(WORDS[lang]["y"])
+    ax.grid(axis="y", color=GRID, linewidth=0.7)
+    ax.set_axisbelow(True)
+    ax.tick_params(length=0)
+    for s in ("top", "right", "left"):
+        ax.spines[s].set_visible(False)
+    ax.spines["bottom"].set_color("#b0b0b0")
+
+
 def draw(trade: Dict[str, Any], bars: pd.DataFrame, lang: str, path: Path) -> None:
     """bars: 1-minute candles of the trade's market, with some room before the entry and after the exit."""
     ev = events(trade, bars)
@@ -197,18 +230,11 @@ def draw(trade: Dict[str, Any], bars: pd.DataFrame, lang: str, path: Path) -> No
     high = max(shown["high"].max(), *(p for p, _, _ in levels))
     pad = 0.05 * (high - low)
 
-    with plt.rc_context({"font.family": ["Times New Roman", "DejaVu Serif"], "font.size": 12, "text.color": INK,
-                         "axes.labelcolor": INK, "xtick.color": MUTED, "ytick.color": MUTED}):
+    with plt.rc_context(STYLE):
         fig, ax = plt.subplots(figsize=(8.2, 4.9), layout="constrained")
         ax.set_xlim(-1, right + 0.5)
         ax.set_ylim(low - pad, high + pad)
-        for up in (True, False):                    # rising candles hollow, falling candles filled: readable in black and white
-            pick = [i for i, (o, c) in enumerate(zip(shown["open"], shown["close"])) if (c >= o) == up]
-            c = shown.iloc[pick]
-            ax.vlines(pick, c["low"], c["high"], color=CANDLE, linewidth=0.8, zorder=2)
-            body = (c["close"] - c["open"]).abs().clip(lower=0.004 * (high - low))
-            ax.bar(pick, body, 0.64, bottom=c[["open", "close"]].min(axis=1), facecolor="white" if up else CANDLE,
-                   edgecolor=CANDLE, linewidth=0.8, zorder=3)
+        draw_candles(ax, shown, high - low)
         ax.plot([x0, x1], [trade["entry_price"]] * 2, color=INK, linewidth=1, zorder=4)
         for price, _ in targets:
             ax.plot([x0, x1], [price] * 2, color=TARGET, linewidth=1.4, dashes=(4, 3), zorder=4)
@@ -226,33 +252,20 @@ def draw(trade: Dict[str, Any], bars: pd.DataFrame, lang: str, path: Path) -> No
                     color=TARGET, markersize=9, label=words["partial"], **ring)
         ax.plot(x1, trade["exit_price"], marker="X", color=INK, markersize=11, label=words["exit"], **ring)
 
-        side = ax.get_yaxis_transform()
-        for (price, name, color), at in zip(levels, spread([p for p, _, _ in levels], 0.052 * (high - low + 2 * pad))):
-            ax.plot([1.0, 1.03], [price, at], transform=side, color=color, linewidth=1, clip_on=False)
-            ax.text(1.04, at, f"{name}: {number(price, '.2f', lang)}", transform=side, va="center", fontsize=11)
-
+        label_levels(ax, levels, high - low + 2 * pad, lang)
         ax.set_title(f"{trade['symbol']}, {words[trade['direction']]}, {entry.strftime('%d.%m.%Y')}: "
                      f"{number(trade['r_multiple'], '+.2f', lang)}R", loc="left", fontsize=13, pad=22)
         ax.text(0, 1.02, words["sub"].format(variant=trade["variant_name"], m=minutes), transform=ax.transAxes, color=MUTED, fontsize=11)
-        ax.set_xticks(*time_labels(shown.index, minutes))
-        ax.yaxis.set_major_formatter(lambda v, _: number(v, ".0f" if v == round(v) else ".2f", lang))
-        ax.set_xlabel(words["x"])
-        ax.set_ylabel(words["y"])
-        ax.grid(axis="y", color=GRID, linewidth=0.7)
-        ax.set_axisbelow(True)
-        ax.tick_params(length=0)
-        for s in ("top", "right", "left"):
-            ax.spines[s].set_visible(False)
-        ax.spines["bottom"].set_color("#b0b0b0")
+        finish_axes(ax, shown, minutes, lang)
         fig.legend(*ax.get_legend_handles_labels(), loc="outside lower center", ncols=3, frameon=False, fontsize=11)
         fig.savefig(path, dpi=200, facecolor="white")
         plt.close(fig)
 
 
-def around(bars: pd.DataFrame, trade: Dict[str, Any]) -> pd.DataFrame:
+def around(bars: pd.DataFrame, trade: Dict[str, Any], back: pd.Timedelta = pd.Timedelta(days=6)) -> pd.DataFrame:
     """The trade's candles with enough room on both sides for the largest candle size, weekends included."""
     room = pd.Timedelta(days=6)
-    a = bars.index.searchsorted(pd.Timestamp(trade["entry_time"]) - room)
+    a = bars.index.searchsorted(pd.Timestamp(trade["entry_time"]) - back)
     return bars.iloc[a: bars.index.searchsorted(pd.Timestamp(trade["exit_time"]) + room)]
 
 
@@ -272,7 +285,9 @@ def main() -> None:
     ap.add_argument("--date", required=True, help="entry day YYYY-MM-DD, or a month YYYY-MM (New York)")
     ap.add_argument("--symbol", choices=("ES", "NQ", "ES+NQ"), default="ES+NQ")
     ap.add_argument("--lang", choices=tuple(WORDS), default="uk")
+    ap.add_argument("--structure", action="store_true", help="market structure known at the entry instead of the trade itself")
     args = ap.parse_args()
+    from tools.structure_chart import LOOK_BACK, draw_structure
     if not re.fullmatch(r"\d{4}-\d\d(-\d\d)?", args.date):
         raise SystemExit("--date must look like 2026-10-08 or 2026-10")
     if hasattr(sys.stdout, "reconfigure"):
@@ -289,9 +304,12 @@ def main() -> None:
     skipped = 0
     for t in sorted(found, key=lambda t: t["entry_time"]):
         when = pd.Timestamp(t["entry_time"])
-        path = CHART_DIR / f"{t['symbol']}_{when:%Y-%m-%d_%H-%M}_{t['variant']}_{args.lang}.png"
+        path = CHART_DIR / f"{t['symbol']}_{when:%Y-%m-%d_%H-%M}_{t['variant']}_{args.lang}{'_structure' * args.structure}.png"
         try:
-            draw(t, around(bars[t["symbol"]], t), args.lang, path)
+            if args.structure:
+                draw_structure(t, around(bars[t["symbol"]], t, LOOK_BACK), args.lang, path)
+            else:
+                draw(t, around(bars[t["symbol"]], t), args.lang, path)
         except DoesNotFit as e:
             skipped += 1
             print(f"Not drawn: {t['symbol']} {when:%Y-%m-%d %H:%M}: {e}")
