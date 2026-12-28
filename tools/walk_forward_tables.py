@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from run_log import run_log  # noqa: E402
 from tools import walk_forward as wf  # noqa: E402
 from tools.oos_stats import ALPHA, mde  # noqa: E402
 
@@ -370,4 +371,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    with run_log("walk_forward_tables"):
+        main()

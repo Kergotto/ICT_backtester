@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 import argparse
+import time
 from pathlib import Path
 from typing import Dict, Optional, Tuple, List, Any
 import numpy as np
@@ -20,6 +21,7 @@ from run_config import (
     drop_bad_ticks,
     load_config,
 )
+from run_log import file_fingerprint, log, run_log
 
 # ==============================================================================
 # 📅 RUN SETTINGS: loaded from config/default.toml (see run_config.py)
@@ -309,6 +311,28 @@ def _print_tradingview_audit_log(
     print("#" * 105 + "\n")
 
 
+def _log_settings(cfg: RunConfig) -> None:
+    log.info("Settings: %s (fingerprint %s)", cfg.path, file_fingerprint(cfg.path))
+    log.info("Period asked for: %s -> %s | Databento data: %s | all variants: %s",
+             BACKTEST_START_DATE, BACKTEST_END_DATE, USE_DATABENTO_5Y, RUN_ABLATION_COMPARISON)
+    for title, table in (("Engine", cfg.engine), ("Strategy", cfg.strategy),
+                         ("Trader's rules", cfg.experience), ("Calendar", cfg.calendar)):
+        log.info("%s: %s", title, ", ".join(f"{k}={v}" for k, v in table.items()))
+
+
+def _log_data(symbol: str, df: pd.DataFrame, dropped: int) -> None:
+    log.info("Data %s: %s -> %s, %d bars", symbol, df.index[0], df.index[-1], len(df))
+    if dropped:
+        log.warning("Data %s: %d bar(s) dropped as bad ticks", symbol, dropped)
+
+
+def _log_results(started: float, *results: BacktestResult) -> None:
+    for r in results:
+        log.info("Result %s %s: %d trades, net %+.2f $, average %+.2fR",
+                 r.symbol, r.strategy_name, r.total_trades, r.net_profit, r.avg_r_multiple)
+    log.info("  took %.1f s", time.perf_counter() - started)
+
+
 def run_cross_index_pair(
     cfg: RunConfig,
     engines: Dict[str, Any],
@@ -350,8 +374,11 @@ def run_backtest_suite(es_path: Path, nq_path: Path) -> None:
         df_es_1m = load_historical_data(es_path, start_date=BACKTEST_START_DATE, end_date=BACKTEST_END_DATE)
         df_nq_1m = load_historical_data(nq_path, start_date=BACKTEST_START_DATE, end_date=BACKTEST_END_DATE)
 
+    loaded_es, loaded_nq = len(df_es_1m), len(df_nq_1m)
     df_es_1m = drop_bad_ticks(CONFIG, "ES", df_es_1m)
     df_nq_1m = drop_bad_ticks(CONFIG, "NQ", df_nq_1m)
+    _log_data("ES", df_es_1m, loaded_es - len(df_es_1m))
+    _log_data("NQ", df_nq_1m, loaded_nq - len(df_nq_1m))
 
     print(
         f"   ES Range: {df_es_1m.index[0]} -> {df_es_1m.index[-1]} ({len(df_es_1m)} bars)\n"
@@ -363,7 +390,10 @@ def run_backtest_suite(es_path: Path, nq_path: Path) -> None:
     def _run_cross_index_pair(
         variant_key: str,
     ) -> Tuple[BacktestResult, ICTMultiTimeframeStrategy, BacktestResult, ICTMultiTimeframeStrategy]:
-        return run_cross_index_pair(CONFIG, engines, df_es_1m, df_nq_1m, variant_key)
+        started = time.perf_counter()
+        out = run_cross_index_pair(CONFIG, engines, df_es_1m, df_nq_1m, variant_key)
+        _log_results(started, out[0], out[2])
+        return out
 
     es_results: List[BacktestResult] = []
     nq_results: List[BacktestResult] = []
@@ -374,15 +404,19 @@ def run_backtest_suite(es_path: Path, nq_path: Path) -> None:
     ):
         print(f"\n2. Running Baselines for {sym}...")
         for baseline in build_baselines(CONFIG, sym):
+            started = time.perf_counter()
             bucket.append(engines[sym].run(df_prim, strategy=baseline, precompute_domain=False))
+            _log_results(started, bucket[-1])
 
     if RUN_ABLATION_COMPARISON:
         for sym, df_prim, df_sec, bucket in (
             ("ES", df_es_1m, df_nq_1m, es_results),
             ("NQ", df_nq_1m, df_es_1m, nq_results),
         ):
+            started = time.perf_counter()
             ict_pure = build_strategy(CONFIG, "pure", sym)
             bucket.append(engines[sym].run(df_prim, strategy=ict_pure, df_secondary=df_sec, precompute_domain=True))
+            _log_results(started, bucket[-1])
 
         r_es_ef, _, r_nq_ef, _ = _run_cross_index_pair("exp_fixed_sl")
         es_results.append(r_es_ef)
@@ -430,12 +464,14 @@ def main(config_path: Optional[str] = None) -> None:
     if config_path is not None:
         apply_config(load_config(config_path))
     print(f"Config: {CONFIG.path}")
+    _log_settings(CONFIG)
     data_dir = Path("data")
     es_data_path = data_dir / "es_1m_sample.csv"
     nq_data_path = data_dir / "nq_1m_sample.csv"
 
     if not USE_DATABENTO_5Y and (not es_data_path.exists() or not nq_data_path.exists()):
         generate_synthetic_pair_data(es_data_path, nq_data_path, num_bars=1500)
+        log.warning("No price files found: made-up prices were generated, the results mean nothing")
 
     run_backtest_suite(es_data_path, nq_data_path)
 
@@ -446,4 +482,6 @@ if __name__ == "__main__":
         default=None,
         help="TOML settings file (default: config/default.toml, the golden baseline)",
     )
-    main(parser.parse_args().config)
+    args = parser.parse_args()
+    with run_log("main"):
+        main(args.config)

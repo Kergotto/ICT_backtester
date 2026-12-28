@@ -33,6 +33,7 @@ from review import brief  # noqa: E402
 from review.cards import CARDS  # noqa: E402
 from review.mentor import SYSTEM, finding_facts, load, review_facts, skipped_examples, write  # noqa: E402
 from review.numbers import mismatch, side_by_side  # noqa: E402
+from run_log import run_log  # noqa: E402
 from tools.explain_saved import source_note  # noqa: E402
 
 REVIEW = ROOT / "data" / "oos" / "strategy_review" / "review.json"
@@ -154,4 +155,5 @@ def main(argv: Optional[List[str]] = None) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    with run_log("mentor"):
+        main()

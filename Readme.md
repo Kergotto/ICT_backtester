@@ -11,6 +11,10 @@ Built entirely in Python, the engine processes historical data to execute struct
 - **Modular Architecture:** Strategy logic is decoupled from broker simulation. Modifications to how a swing point or Fibonacci level is calculated do not require re-engineering the core portfolio or execution manager.
 - **Accuracy Over Speed:** The primary objective is absolute mathematical precision and visual chart alignment over raw execution speed.
 
+### Run Logs
+
+Every run of `main.py` writes a log file to `logs/` (it stays on your computer, git ignores it): the settings and code version used, the data loaded, the result of every strategy version, warnings and errors. The path is shown when the run ends. The longer scripts `tools/rule_ablation.py`, `tools/walk_forward_tables.py` and `tools/mentor.py` log their start, end and errors in the same way.
+
 ---
 
 ### Development Roadmap (Academic Schedule)

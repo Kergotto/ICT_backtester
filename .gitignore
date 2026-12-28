@@ -13,7 +13,8 @@ env/
 # Files Containing Secrets
 .env
 
-# Temporary saves and charts the program makes itself
+# Temporary saves, logs and charts the program makes itself
 data/cache/
+/logs/
 /es_chart.html
 /nq_chart.html
