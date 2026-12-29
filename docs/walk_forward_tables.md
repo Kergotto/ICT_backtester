@@ -41,6 +41,13 @@ tables were asked for by the supervisor on 2026-12-24, after the registered resu
   the strategy's average as a line. It is a picture of the shared-day check, so the share of runs at least as good as the
   strategy is that p-value and not the registered one. Bars are 0.01R wide and the strategy's average is an edge between bars.
 
+- Added on 2026-12-29, after the results were known: `tools/shared_day_test.py` repeats the shared-day test for the six
+  versions of the 5-year run (ES and NQ together, 2022 to 2026 without the calibration month, 10,000 runs, seed 42), because
+  the supervisor asked for updated p-values with Holm's correction. Holm is applied to the same eight tests as before (six
+  5-year tests and two walk-forward tests), once with the registered and once with the shared-day p-values. The numbers were
+  first calculated with a script the same day; the tool uses the same seeds and must give the same numbers. The two versions
+  with a moving stop are compared with random trades whose stop never moves, as in the registered test.
+
 ## How it is read (fixed in advance)
 
 - The registered p-value and the registered readings stay the result. The shared-day p-value is a

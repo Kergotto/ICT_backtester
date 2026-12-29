@@ -13,7 +13,7 @@ Built entirely in Python, the engine processes historical data to execute struct
 
 ### Run Logs
 
-Every run of `main.py` writes a log file to `logs/` (it stays on your computer, git ignores it): the settings and code version used, the data loaded, the result of every strategy version, warnings and errors. The path is shown when the run ends. The longer scripts `tools/rule_ablation.py`, `tools/walk_forward_tables.py` and `tools/mentor.py` log their start, end and errors in the same way.
+Every run of `main.py` writes a log file to `logs/` (it stays on your computer, git ignores it): the settings and code version used, the data loaded, the result of every strategy version, warnings and errors. The path is shown when the run ends. The longer scripts `tools/rule_ablation.py`, `tools/walk_forward_tables.py`, `tools/shared_day_test.py` and `tools/mentor.py` log their start, end and errors in the same way.
 
 ### Trade Charts
 
